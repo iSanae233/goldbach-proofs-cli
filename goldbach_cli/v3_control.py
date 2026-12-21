@@ -625,10 +625,21 @@ def request_task_page(client: Client, params: dict[str, Any]) -> dict[str, Any]:
     rows = checked_rows(page)
     offset, limit = params["offset"], params["limit"]
     summary = params.get("summary")
-    # Some servers include the flag but ignore exclude_challenges. An
-    # ordinary page cannot tell us whether challenges affected its offset
-    # or total. Check the remaining ranges in compact batches first.
     if all(row.get("challenge_only") is False for row in rows):
+        if page["total"] == len(rows):
+            return page
+
+        # A server can include the flag yet ignore the filter. Compare the
+        # same selection without exclusion, requesting just one summary.
+        # Never include the probe row in the caller's result.
+        query = {**params, "summary": "1", "offset": 0, "limit": 1}
+        del query["exclude_challenges"]
+        unfiltered = fetch(query)
+        if checked_rows(unfiltered) and unfiltered["total"] > page["total"]:
+            return page
+
+        # Equal counts are ambiguous: either there are no challenges or
+        # the server ignored exclusion. Verify the unseen ranges.
         cursor = 0
         while cursor < page["total"]:
             if cursor == offset and rows:

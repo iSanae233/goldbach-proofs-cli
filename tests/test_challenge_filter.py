@@ -112,3 +112,54 @@ class ChallengeFilterTests(unittest.TestCase):
                 self.assertEqual([row["id"] for row in result["tasks"]], ["5"])
                 self.assertEqual(result["total"], 3)
                 self.assertIsNone(result["next_offset"])
+
+    def test_modern_multi_page_filter_only_probes_one_extra_row(self):
+        rows = [{"id": str(i), "desk": "erdos", "challenge_only": i % 10 == 0}
+                for i in range(9350)]
+        ordinary = [r for r in rows if not r["challenge_only"]]
+
+        def modern(method, path, *, params):
+            items = ordinary if params.get("exclude_challenges") else rows
+            offset = params["offset"]
+            return {"tasks": items[offset:offset + params["limit"]], "total": len(items)}
+
+        self.client.request.side_effect = modern
+        for offset in (0, 30):
+            for summary in (False, True):
+                with self.subTest(offset=offset, summary=summary):
+                    self.client.request.reset_mock()
+                    result = self.mcp(summary=summary, offset=offset, limit=30, query="abc",
+                                      sort="newest", ready_only=True, visibility="public")
+                    self.assertEqual(result["tasks"], ordinary[offset:offset + 30])
+                    self.assertEqual((result["total"], result["next_offset"]), (8415, offset + 30))
+                    calls = [c.kwargs["params"] for c in self.client.request.call_args_list]
+                    self.assertEqual(len(calls), 2)
+                    expected = dict(calls[0], offset=0, limit=1, summary="1")
+                    del expected["exclude_challenges"]
+                    self.assertEqual(calls[1], expected)
+
+        self.client.request.reset_mock()
+        result = self.cli("--exclude-challenges", "--limit", "30", "--offset", "30")
+        self.assertEqual(result["tasks"], ordinary[30:60])
+        self.assertEqual(self.client.request.call_count, 2)
+
+    def test_probe_cannot_override_visible_challenge(self):
+        self.rows = self.rows[:4]
+        result = self.mcp(summary=False, limit=2)
+        self.assertEqual(result["tasks"], [self.rows[1], self.rows[3]])
+        self.assertTrue(all(c.kwargs["params"].get("exclude_challenges")
+                            for c in self.client.request.call_args_list))
+
+    def test_equal_totals_check_unseen_summaries_without_full_download(self):
+        self.rows = [row for row in self.rows if not row["challenge_only"]]
+
+        def summaries(method, path, *, params):
+            self.assertEqual(params.get("summary"), "1")
+            start = params["offset"]
+            return {"tasks": self.rows[start:start + params["limit"]], "total": len(self.rows)}
+
+        self.client.request.side_effect = summaries
+        result = self.mcp(summary=True, limit=5, offset=5)
+        self.assertEqual(result["tasks"], self.rows[5:10])
+        self.assertEqual(result["total"], len(self.rows))
+        self.assertEqual(result["next_offset"], 10)
