@@ -111,6 +111,35 @@ class HeartbeatCommands(unittest.TestCase):
 
 
 class TaskCommands(unittest.TestCase):
+    def test_next_offset_resumes_after_filtered_rows_without_losing_prefetch(self):
+        rows = [{"id": key, "desk": "erdos", "challenge_only": key == "D",
+                 "claims_closed": key == "B"} for key in "ABCDEFG"]
+
+        def page(method, path, *, params):
+            start = params["offset"]
+            return {"total": len(rows), "tasks": rows[start:start + params["limit"]]}
+
+        with patch.object(v3_control, "build_client") as client:
+            client.return_value.request.side_effect = page
+            for offset, expected, next_offset in [(0, "AC", 4), (4, "EF", 6), (6, "G", None)]:
+                result = json.loads(invoke("tasks", "--desk", "erdos", "--limit", "2",
+                                           "--offset", str(offset)))
+                self.assertEqual([row["id"] for row in result["tasks"]], list(expected))
+                self.assertEqual(result["next_offset"], next_offset)
+                self.assertEqual(result["has_more"], next_offset is not None)
+                self.assertEqual(result["total"], 7)
+
+    def test_next_offset_skips_trailing_filtered_rows_on_final_batch(self):
+        rows = [{"id": key, "claims_closed": key in "BD"} for key in "ABCD"]
+        with patch.object(v3_control, "build_client") as client:
+            client.return_value.request.side_effect = [
+                {"tasks": rows[:2], "total": 4}, {"tasks": rows[2:], "total": 4},
+            ]
+            result = catalogue.list_tasks("erdos", 2)
+            self.assertFalse(result["has_more"])
+            self.assertIsNone(result["next_offset"])
+
+
     def test_compact_skips_challenge_deduplicates_live_pages_and_advances_raw_offset(self):
         def row(i, **kwargs):
             return {"id": f"L-erdos-{i}", "desk": "erdos", "challenge_only": False, "points": i,

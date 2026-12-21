@@ -172,7 +172,7 @@ def list_tasks(
             cur_offset = offset
             continue
         before = len(rows)
-        for row in batch:
+        for position, row in enumerate(batch, start=cur_offset):
             if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
                 raise ValueError("Malformed task listing: each task needs an ID")
             ident = row["id"]
@@ -186,7 +186,8 @@ def list_tasks(
                 fields = ("id", "desk", "status", "statement_sha256", "updated_at",
                           "points", "readiness", "challenge_only", "hard_flag")
                 row = {key: row[key] for key in fields if key in row}
-            rows[ident] = row
+            first_position = rows[ident][0] if ident in rows else position
+            rows[ident] = (first_position, row)
         # The queue may move between pages. Preserve first-seen order and
         # newest values, counting server rows (including duplicates) for offset.
         cur_offset += len(batch)
@@ -195,12 +196,21 @@ def list_tasks(
         if total is None and (len(batch) < batch_limit or len(rows) <= before):
             break
 
-    tasks = list(rows.values())[:limit]
+    # Resume at the first unreturned server row, even when we prefetched
+    # beyond it. Neither the displayed count nor the end of the batch is safe.
+    ordered = list(rows.values())
+    tasks = [row for _, row in ordered[:limit]]
+    next_offset = None
+    if len(ordered) > limit:
+        next_offset = ordered[limit][0]
+    elif batch and ((total is not None and cur_offset < total)
+                    or (total is None and len(batch) == batch_limit)):
+        next_offset = cur_offset
     return {
         "problem": problem, "desk": problem,
         "offset": offset, "sort": sort_key,
         "available": len(tasks), "total": total if total is not None else cur_offset,
-        "has_more": len(rows) > limit or (bool(batch) and total is not None and cur_offset < total),
+        "has_more": next_offset is not None, "next_offset": next_offset,
         "tasks": tasks,
     }
 
