@@ -29,7 +29,9 @@ from .ratings import (
     validate_rating_feedback,
     validate_rating_stars,
 )
-from .v3_control import ApiError, Client, DEFAULT_URL, build_client, publish_task_batch, update_task_metadata
+from .v3_control import (
+    ApiError, Client, DEFAULT_URL, build_client, publish_task_batch, request_task_page, update_task_metadata,
+)
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -1173,7 +1175,7 @@ class GoldbachMcpServer:
                 }
                 if use_summary:
                     params["summary"] = "1"
-                res = self.client.request("GET", "/api/v1/tasks", params=params)
+                res = request_task_page(self.client, params)
                 if isinstance(res, dict):
                     res = _attach_pagination(res, items_key="tasks", entity="tasks", limit=limit, offset=offset)
                 return False, res

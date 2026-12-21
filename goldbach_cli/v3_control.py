@@ -604,6 +604,76 @@ def cmd_whoami(args: argparse.Namespace) -> None:
     print(json.dumps(who, indent=2, ensure_ascii=False))
 
 
+def request_task_page(client: Client, params: dict[str, Any]) -> dict[str, Any]:
+    """Keep CLI and MCP offsets relative to ordinary tasks on legacy servers."""
+    def fetch(query):
+        return client.request("GET", "/api/v1/tasks", params=query)
+
+    page = fetch(params)
+    if not params.get("exclude_challenges"):
+        return page
+
+    def checked_rows(response):
+        if (not isinstance(response, dict) or not isinstance(response.get("tasks"), list)
+                or type(response.get("total")) is not int or response["total"] < 0
+                or not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]
+                           and (not params.get("desk") or row.get("desk") == params["desk"])
+                           for row in response["tasks"])):
+            raise SystemExit("Unexpected v3 task list. Check the --desk filter and selected server.")
+        return response["tasks"]
+
+    rows = checked_rows(page)
+    offset, limit = params["offset"], params["limit"]
+    summary = params.get("summary")
+    # Some servers include the flag but ignore exclude_challenges. An
+    # ordinary page cannot tell us whether challenges affected its offset
+    # or total. Check the remaining ranges in compact batches first.
+    if all(row.get("challenge_only") is False for row in rows):
+        cursor = 0
+        while cursor < page["total"]:
+            if cursor == offset and rows:
+                cursor += len(rows)
+                continue
+            end = offset if cursor < offset else page["total"]
+            size = min(200, end - cursor, page["total"] - cursor)
+            probe = checked_rows(fetch({**params, "summary": "1", "offset": cursor, "limit": size}))
+            if not probe or any(row.get("challenge_only") is not False for row in probe):
+                break
+            cursor += len(probe)
+        else:
+            return page
+
+    # A filtered total requires inspecting the complete legacy result. Only
+    # retain the requested slice, and bound the scan by the initial total.
+    query = dict(params)
+    query.pop("summary", None)
+    selected = []
+    count = scanned = 0
+    total = page["total"]
+    while scanned < total:
+        if not summary and not offset and not scanned and page["tasks"]:
+            batch = page["tasks"]
+        else:
+            size = min(MAX_FULL_TASK_LIST_LIMIT, total - scanned)
+            batch = checked_rows(fetch({**query, "offset": scanned, "limit": size}))
+        if not batch:
+            raise SystemExit("Incomplete legacy task list. Refresh the task selection.")
+        for row in batch:
+            if type(row.get("challenge_only")) is not bool:
+                raise SystemExit("Cannot exclude challenges: full task rows lack a boolean challenge_only flag.")
+            if row["challenge_only"]:
+                continue
+            if offset <= count < offset + limit:
+                if summary:
+                    fields = ("id", "desk", "status", "statement_sha256", "updated_at",
+                              "points", "readiness", "challenge_only", "hard_flag")
+                    row = {key: row[key] for key in fields if key in row}
+                selected.append(row)
+            count += 1
+        scanned += len(batch)
+    return {"tasks": selected, "total": count, "offset": offset, "limit": limit}
+
+
 def cmd_tasks(args: argparse.Namespace) -> None:
     if not 1 <= args.limit <= 200 or args.offset < 0:
         raise SystemExit("Use --limit 1..200 and --offset >= 0. For a specific task run v3 show ID.")
@@ -628,7 +698,7 @@ def cmd_tasks(args: argparse.Namespace) -> None:
     }
     if use_summary:
         params["summary"] = "1"
-    res = client.request("GET", "/api/v1/tasks", params=params)
+    res = request_task_page(client, params)
     if (not isinstance(res.get("tasks"), list) or type(res.get("total")) is not int or res["total"] < 0
             or not all(isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]
                        and isinstance(t.get("desk"), str) and (not args.desk or t["desk"] == args.desk)
