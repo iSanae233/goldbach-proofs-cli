@@ -2,9 +2,11 @@
 name: goldbach-research-loop
 description: >-
   在已有 Goldbach 研究台上拆解母题、查重、制作与复核双语 Lean 任务、评分、按审批分批发题、巡检和回接社区证明。Use for research planning, task publication, first challenge routing, and read-only reintegration. 单题解答或提交用 goldbach-cli，新建研究台用 goldbach-desk-launch。
+metadata:
+  version: "3.4"
 ---
 
-# 在已有研究台推进研究
+# 在已有研究台推进研究（Research Loop v3.4）
 
 先确认本轮要回答的数学问题、能改变决定的最小检验和用户授权的操作。准确区分本地草稿、只读核对、联网预演、正式发布、接收证明与代入母题。调用脚本前确认目标站点和台名。研究暂停时保留已做工作，仅按要求静态回放。
 
@@ -13,7 +15,7 @@ description: >-
 | 用户要什么 | 从哪里开始 | 何时停止 |
 |---|---|---|
 | 只查题或同题覆盖 | 用现有凭据读全状态、比对近邻和定理签名 | 报告范围、失败请求和仍未覆盖的版本，不认领 |
-| 拆题、设计研究路线 | [研究尺子](references/research-ruler.md)和[拆题产出](references/decomposition-deliverables.md) | 给出真实缺口、可复用输入和依赖图，缺少证据的项标待核 |
+| 拆题、设计研究路线 | [研究尺子](references/research-ruler.md)和[拆题产出](references/decomposition-deliverables.md) | 整波复核，列出缺口、复用输入、依赖和合并理由，缺证据标待核 |
 | 审稿、评分、试用样例 | 下方本地流程及[文本规则](references/statement-and-text-rules.md)、[评分说明](references/task-scoring-rubric.md) | 交付本地文件和问题清单，不发网络预演 |
 | 发题、调整路线 | [拆题与独审](references/difficulty-and-review-guide.md)、[接口契约](references/desk-api-contract.md)、[身份与权限](references/auth-and-secrets.md) | 只执行本批授权的阶段，收件回执和通过结果分开报告 |
 | 只读巡检、验收或回接 | [巡检](references/desk-watch-and-loop.md)、[社区回接](references/community-reintegration.md) | 核对实际证明与母题剩余义务，不建台、不发题、不写站、不改积分或署名 |
@@ -41,7 +43,9 @@ python scripts/collision_check.py --new draft.json --corpus across-desks.json
 
 ## 二、设计并本地复核
 
-- 画清子题、路线和母题关系。Track A 需要可行证明路线，先做反例筛查。Track B 须有实质化简和真实未解义务，明确 `research_open`。不要把几乎等同原题的最后一步包装成普通题。已知结论和条件结论都要标清范围。
+- **先规划整波，再写第一张 Lean 题卡。** 从母题最难的剩余步骤出发，盘点已有路线、可复用结果、并行任务和依赖。逐条说明解出或否定后，母题能少证明什么、排除哪类反例或改变哪项决策。新机制可独立立项，近期已发过其他路线不构成推迟理由。没有实质推进时允许本轮发 0 题，记录缺口与重开条件。
+- **按数学贡献划分任务。** Track A 须有已核实的文献证明或经非作者复核的完整纸证，先筛查反例。优先交付完整的困难题或研究级定理，不设难度比例或题数指标。只服务于一条推导、无独立复用价值且预计 30 分钟内可完成的辅助引理，合并进所服务的定理。短引理确能支撑多条路线时可以单列，写清各自的使用位置。
+- **复核整波的净推进。** 写题卡前由非作者先核对证明和回接步骤，再检查假拆、碎题、遗漏分支和重复。分别试推首题很快解决、关键题长期卡住、全波完成三种结果。已知结论和条件结论标清范围。Track B 分支须经实质化简、保留真实未解义务，并标记 `research_open` 与 `challenge_only=true`。完整母题单独审查。严禁把几乎等同原题的剩余步骤列入普通池。详见[拆题产出](references/decomposition-deliverables.md)与[难度审查](references/difficulty-and-review-guide.md)。
 - 独立复核数学正确性和研究价值。公开卡用可访问的固定来源和双语说明，保留足够前提、第一步和可检验的正反标准。私有推导和审批材料留在本机。锁版 Lean 先做类型检查，详见[本机 Lean](references/lean-local-setup.md)。每道 stub 允许一条 `sorry` 警告，最终证明禁用 `sorry`。题面控制在 8,000 个 UTF-8 字节内，保存原始 stub 与 `LEAN_STUB_OK` 日志。
 - 可以用[五流草稿](examples/sample-batch.json)做下方离线演练。真实批次改用本轮草稿。`--format batch` 输出单台、依赖在前、1–10 题的完整请求对象。`--format payload` 仍是裸数组，不要把数组的审核指纹用于重新包装的请求。存在批外依赖时给评分脚本加 `--dependencies` 和已核对的全状态快照。
 

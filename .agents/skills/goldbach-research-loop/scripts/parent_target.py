@@ -53,6 +53,7 @@ def routing_observation(desk, rows, report):
         "open_dynamic_targets": sorted(key for key in challenges if rows[key].get("role") == "target"
                                        and rows[key].get("status") == "open"
                                        and rows[key].get("origin") == "dynamic"),
+        "public_challenge_metadata_ok": observation == "VISIBLE_CHALLENGES" and unknown == 0,
         "claim_checked": False, "track_b_routing": "UNKNOWN",
         "note": "Metadata alone cannot confirm automatic claim or recommendation behavior. "
                 "Request same-desk deployment evidence. Do not claim a task as a test.",

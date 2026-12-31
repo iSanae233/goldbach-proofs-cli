@@ -211,6 +211,42 @@ def prepared(**values):
 
 
 class PublicFields(unittest.TestCase):
+    def test_targets_require_explicit_challenge_opt_in_on_both_export_paths(self):
+        import publish_tasks
+        import score_tasks as scores
+        import task_contract
+        row = prepared(role="target", tier="research", status_kind="open_conjecture",
+                       challenge_only=True)
+        valid, = scores.strip_for_payload(scores.score_batch([row]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tasks.json"
+            for flag in (None, False):
+                draft, public = dict(row), dict(valid)
+                for t in (draft, public):
+                    if flag is None:
+                        del t["challenge_only"]
+                    else:
+                        t["challenge_only"] = flag
+                with self.subTest(flag=flag, path="payload"), self.assertRaisesRegex(ValueError, "challenge_only"):
+                    scores.strip_for_payload(scores.score_batch([draft]))
+                with self.subTest(flag=flag, path="batch"), self.assertRaisesRegex(ValueError, "challenge_only"):
+                    scores.batch_envelope([public])
+                with self.subTest(flag=flag, path="review"), self.assertRaisesRegex(ValueError, "challenge_only"):
+                    task_contract.validate_row(public)
+                path.write_text(json.dumps([public]), encoding="utf-8")
+                with self.subTest(flag=flag, path="validate"), self.assertRaisesRegex(ValueError, "challenge_only"):
+                    publish_tasks.load_batch(path)
+
+    def test_one_frozen_goal_cannot_be_exported_under_two_ids(self):
+        import score_tasks as scores
+        first = prepared(id="L-first")
+        copy = prepared(id="L-copy", brief={"en": "Reworded", "zh": "换了说明"})
+        with self.assertRaisesRegex(ValueError, "L-first.*L-copy"):
+            scores.strip_for_payload(scores.score_batch([first, copy]))
+        # The same syntax can resolve differently with other imports.
+        distinct = dict(copy, imports=["Other.Module"])
+        self.assertEqual(len(scores.strip_for_payload(scores.score_batch([first, distinct]))), 2)
+
     def test_graph_scoring_and_safe_payload(self):
         import score_tasks as scores
         row = prepared(track="A", proof_basis="private", target_card="private", review_path="private",
@@ -228,7 +264,8 @@ class PublicFields(unittest.TestCase):
                        dict(statement="x"*8001), dict(brief={"zh": "单语"}), dict(role="bogus")):
             with self.subTest(change=list(change)), self.assertRaises(ValueError):
                 scores.strip_for_payload(scores.score_batch([prepared(**change)]))
-        target = prepared(id="L-open", role="target", tier="research", status_kind="open_conjecture")
+        target = prepared(id="L-open", role="target", tier="research", status_kind="open_conjecture",
+                          challenge_only=True, statement="by exact 1 = 1")
         with self.assertRaises(ValueError):
             scores.strip_for_payload(scores.score_batch([target, prepared(depends_on=["L-open"])]))
 
@@ -313,6 +350,8 @@ class Example(unittest.TestCase):
             self.assertNotIn("rubric_codes", tasks[0])
             review = gate.skeleton(body, publisher.PRODUCTION)
             gates = review["tasks"][tasks[1]["id"]]["gates"]
+            self.assertEqual(gates["independent_review"]["granularity"],
+                             {"decision": "UNKNOWN", "parent_effect": "", "why_separate": "", "wave_sha256": ""})
             self.assertEqual(gates["track_b_routing"]["routing"]["ordinary_claim_excluded"], "UNKNOWN")
             self.assertEqual(gates["preview"]["request_sha256"], gate.digest(body))
             empty = Path(tmp) / "review.json"

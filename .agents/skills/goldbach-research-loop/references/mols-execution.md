@@ -17,10 +17,19 @@ R22–R23 的证书接口及数据接线保留为辅助成果，原轮号与证�
 
 ## 2. 用实际发布客户端，而不是绕开它
 
-最近 MOLS 五题的历史 wrapper 直接用 publish_tasks.py 的 Client.request；受支持的 desk_api.py post 现在也走同一门禁，短路在任务 HTTP 请求前，其中 desk_api 的失败短路在凭据 PATCH 探测前。历史 root 包装脚本及回执是原始证据，不再作为新发题入口（它们可能先写本地 commit-sent 标记）；直接走已批准清单及 desk_api.py。其他题台复用[通用发布检查](difficulty-and-review-guide.md#43-发布)，无需引入本机 MOLS 运行配置。不要用裸 HTTP 绕过本地门禁。
+最近 MOLS 五题的历史 wrapper 直接用 publish_tasks.py 的 Client.request；受支持的 desk_api.py post 现在也走同一门禁，短路在只读 /api/v1/whoami 凭据检查与任务 HTTP 请求前（普通预演与发布不再执行 PATCH 探测）。历史 root 包装脚本及回执是原始证据，不再作为新发题入口（它们可能先写本地 commit-sent 标记）；直接走已批准清单及 desk_api.py。其他题台复用[通用发布检查](difficulty-and-review-guide.md#43-发布)，无需引入本机 MOLS 运行配置。不要用裸 HTTP 绕过本地门禁。
 
 1. 冻结真正将发送的 JSON，按题或可独立请求的依赖组保存。运行 py -3 -X utf8 scripts/mols_release_gate.py template PAYLOAD，把输出保存于同批 approved-queue 旁为 release-review.json，初始全 UNKNOWN，仅填真实证据。持久引用原审阅页、批准记录和原始回执，不另开同内容的放行表。
 2. 每题总记录绑定完整任务规范化 JSON 的 SHA-256 和题面 UTF-8 字节 SHA-256；每门的 fingerprint 只绑定它实际依赖的输入。修改后先比较新模板，保留没有变的门与原时点，只重查受影响的门。任务级封套、授权及预演须重绑，不把文件行尾或键顺序变动误当题面变化。保留 RFC 3339 UTC 实核时间、真实作者/核查人、判语和每份证据的路径及原字节 SHA。独审和查重价值复核须由两名不同的非作者签认。
+   **独立发题的依据。** 在每题原有的 `gates.independent_review.granularity` 中记录以下四项。判断和整波规划表保存在本地，沿用该门的非作者、时间及带 SHA-256 的 `evidence`，不得放进公开题面。
+
+   - `parent_effect` 写明结果或反例会消除哪项母题义务、保留哪些条件，或改变哪项研究决定。
+   - `why_separate` 写明并入相邻题会失去哪项独立工作。若保留短引理，指出实际使用它的不同路线和位置。可参考[整波规划](decomposition-deliverables.md#社区开工与整波规划)。
+   - `wave_sha256` 填整波规划表的文件摘要。将这份表作为 `dedupe.evidence` 的附件，在 `dedupe.dedupe.sources` 中 `source=batch` 的 `evidence_sha256` 列表里引用同一摘要。分多次发送时，各请求都引用同一份当前规划表。增删候选要更新该表，重审受影响的独立价值和查重记录。程序核对本次附件的字节及两位复核者引用的一致性，无法发现未登记的其他请求。
+   - `decision` 初始为 `UNKNOWN`。仅在独审确认可单列且上述三项已核实时填 `KEEP`。应合并时记录 `MERGE`，修改草稿再送审。缺项、未决或应合并都会阻止预演和提交。程序只检查记录完整性，数学判断由复核者负责。
+
+   **旧审核记录。** 保留原件，在新文件生成模板。补做缺失的粒度判断。同一请求内增删题或更改其他题的目标、导入、依赖、来源、双语题面或说明等会改变独审和查重指纹。重新核对受影响的门，无需重复完成仍有效的 Lean 检查。分批提交时仍须在附件中覆盖整波，不得靠分批跳过比较。
+
 3. dedupe 门填写 detail 字段 dedupe：remaining_work、judgment、nearby（reference、relation、comparison、disposition）及 sources。必有 desk_all、across_desks（两者全态、pre_release、本地核验策略 24 小时内）、locked_and_local、literature、batch。每项填写 scope、version、checked_at、expected、actual、pagination_complete、outcome、evidence_sha256、failed_requests。保留真正失败请求；补齐须举同请求重试证据，写 RETRIED_COMPLETE 与 recovery_evidence（已绑定的 SHA）；补充来源失败如无碍需有 nonimpact_reason。零命中不自动证明数学不重复；必查缺口不能删成补充。
 4. scope 门引用同结构的结果范围记录。lean 门绑定 toolchain、dependency_revision、stub_sha256、exit_code 和 extracted_statement_sha256。按[题面模板](statement-and-text-rules.md)逐字节核对题号对应的完整目标，保留原始换行。texts_score 门用 text_score 填 hard_errors、points_base、band、rubric_revision，保留五档与双语人工复核。authorization 记录批准来源 reference 与 actions（preview/commit），不会向站点授权。Track A 的 track_a_proof 签认完整证明依据。Track B 的 track_b_open 签认仍开放、目标紧致化和正反交付，不要求证出。独立的 track_b_routing 必须核同台动态入口、默认推荐/常规领题排除及主动研究选领。
 5. 离线先跑 py -3 -X utf8 scripts/mols_release_gate.py preview PAYLOAD --review REVIEW。全部合格且当前授权明确才能使用正常的预演，预演不保证只读。写回 preview 门的 request_sha256 和原始已验收回执（同步须按复核指南 §4.4 逐项比对全部已发送字段及题面哈希；异步必须保留同 job 的 intake、终态，回执能证明是 dry-run 且终态逐题可绑定；仅 checking 或公开终态不带足够字段就保持 UNKNOWN，不重投）。先跑离线 commit，再设置 GOLDBACH_RELEASE_REVIEW 为该记录路径，才按现有步骤提交并逐字段回读。一次 HTTP 包内有一题被阻断则不发该包；互不依赖的合格题在单独、重新绑定并正确预演的小包可继续。查是否反复有 in-flight job 的原已批准清单要求仍有效。

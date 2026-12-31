@@ -28,6 +28,67 @@ def v3_errors(raw: bytes, **policy) -> list[str]:
 
 
 class ProofGuardTests(unittest.TestCase):
+    closure_stmt = ("∀ S : Set ℝ,\n"
+                    "  _root_.closure S = _root_.closure S")
+
+    def closure_preflight(self, files, statement, kind="prove"):
+        return v3_control.local_preflight(
+            files, entry_file=ENTRY, kind=kind, task_imports=[], verified_modules=set(),
+            policy_doc={"forbidden_patterns": [r"\b(?:Lean|_root_|sorry)\b"]},
+            expected_statement=statement,
+        )
+
+    def test_frozen_closure_template_preserves_uploaded_bytes(self):
+        gap = {**GAP, "statement": self.closure_stmt}
+        for kind in ("prove", "refute"):
+            with self.subTest(kind=kind):
+                text = catalogue.template_text(gap, kind).replace("  sorry", "  intro h")
+                text = text.replace("theorem ", "open Set\nlemma aux : True := trivial\n"
+                                    "set_option maxHeartbeats 400000 in\ntheorem ")
+                raw = text.encode()
+                files = {ENTRY: raw}
+                self.assertEqual(self.closure_preflight(files, self.closure_stmt, kind), [])
+                lean_guard.local_check_proof(raw, gap, Path("."), kind=kind)
+                _, digest = archive_submit.validate_bundle(files, ENTRY, self.closure_stmt, kind=kind)
+                self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
+                self.assertEqual(files[ENTRY], raw)
+
+    def test_closure_exemption_requires_one_exact_entry_signature(self):
+        stmt = self.closure_stmt
+        text = f"theorem {MODULE} : ({stmt}) := by\n  intro h\n"
+        for source, expected in (
+            (text, None), (text, "True"), (text + text, stmt),
+            (text.replace(MODULE, "Fake"), stmt), ("fake" + text, stmt),
+            (text.replace(":= by", ":= byx"), stmt), (text.replace("\n  ", " "), stmt),
+            ("/-\n" + text + "-/\ntheorem other : True := trivial", stmt),
+            (text + "  exact _root_.closure h", stmt), (text + "-- _root_.closure", stmt),
+            (text + "  exact _root_.other h", stmt),
+            *((text.replace(".closure", name), stmt.replace(".closure", name))
+              for name in (".other", ".closureX", ".closure.foo", ".closure'", ".closure?")),
+        ):
+            with self.subTest(source=source, expected=expected):
+                raw = source.encode()
+                self.assertIn("_root_", str(self.closure_preflight({ENTRY: raw}, expected)))
+                with self.assertRaisesRegex(SystemExit, "_root_"):
+                    archive_submit.validate_bundle({ENTRY: raw}, ENTRY, expected)
+                with self.assertRaisesRegex(SystemExit, "_root_"):
+                    lean_guard.local_check_proof(raw, {**GAP, "statement": expected}, Path("."), kind="prove")
+        self.assertIn("_root_", str(self.closure_preflight({ENTRY: text.encode()}, stmt, "cut")))
+        for token in ("sorry", "_root_.other"):
+            mixed = stmt.replace("= _root_.closure", f"= {token}")
+            raw = text.replace(stmt, mixed).encode()
+            self.assertIn(token.split(".")[0], str(self.closure_preflight({ENTRY: raw}, mixed)))
+            with self.assertRaisesRegex(SystemExit, token.split(".")[0]):
+                archive_submit.validate_bundle({ENTRY: raw}, ENTRY, mixed)
+        files = {ENTRY: (f"import {MODULE}.Part\n" + text).encode(),
+                 ENTRY[:-5] + "/Part.lean": text.replace(MODULE, MODULE + ".Part").encode()}
+        self.assertIn("_root_", str(self.closure_preflight(files, stmt)))
+        with self.assertRaisesRegex(SystemExit, "_root_"):
+            archive_submit.validate_bundle(files, ENTRY, stmt)
+        with self.assertRaisesRegex(SystemExit, "_root_"):
+            lean_guard.local_check_proof(text.encode(), {**GAP, "statement": stmt}, Path("."),
+                                         kind="prove", require_theorem=False)
+
     def test_nested_module_entry_is_resolved_alongside_its_helpers(self):
         module = "Conjectures.Erdos.Examples.Demo"
         entry = "lean/Conjectures/Erdos/Examples/Demo.lean"

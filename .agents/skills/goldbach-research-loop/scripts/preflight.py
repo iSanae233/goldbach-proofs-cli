@@ -8,6 +8,8 @@ readable list, exit 1 means a failed check and exit 2 a configuration error.
 import argparse
 import json
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -102,15 +104,26 @@ def check_token(probe):
     return True
 
 
+def _resolve_lean():
+    explicit = os.environ.get("GOLDBACH_LEAN", "").strip()
+    if explicit:
+        return os.path.abspath(explicit) if os.path.dirname(explicit) else explicit
+    found = shutil.which("lean")
+    if found:
+        return found
+    elan = Path.home() / ".elan" / "bin" / ("lean.exe" if os.name == "nt" else "lean")
+    if elan.is_file():
+        return str(elan)
+    return "lean"
+
+
 def check_lean():
-    lean = os.environ.get("GOLDBACH_LEAN", "lean")
+    lean = _resolve_lean()
     repo = os.environ.get("GOLDBACH_LEAN_REPO", "").strip()
     if not repo or not os.path.isdir(repo):
         print("%s set GOLDBACH_LEAN_REPO to an existing Lean project" % WARN)
         return False
     print("%s GOLDBACH_LEAN_REPO = %s" % (OK, repo))
-    if os.path.dirname(lean):
-        lean = os.path.abspath(lean)
     try:
         v = subprocess.run([lean, "--version"], cwd=repo, capture_output=True, text=True,
                            encoding="utf-8", errors="replace")

@@ -21,7 +21,7 @@ If a manual research conversation is active, do not start a competing copy from 
 2. Poll once with the canonical watcher. Check exit status and the report's fresh timestamp. A failed request must not advance the baseline or be reported as no change; preserve its real error and pending work.
 3. Prefer `reintegration_action` over legacy `overall_action`, and inspect `pending_reintegration`. Handle P0 scope/evidence, P1/P2 and useful individual results through the read-only [community reintegration mode](community-reintegration.md). A legacy `NONE` with pending items is not idle.
 4. Compare remaining obligations with a distinct internal mechanism and due external discovery. Record the exact next action and owner, then actually dispatch within the authorized configuration. If none is actionable after the bounded design pass, record an external-wait condition and the real next wake-up.
-5. Enforce the per-activation publication cap without discarding unfinished research. Every publication retains the original proof, reuse, difficulty, authorization and readback gates. A UI model setting or a self-review does not substitute for independent review.
+5. Enforce the configured overall and per-desk [wave limits](desk-watch-and-loop.md) for each activation without discarding unfinished research. Every publication retains the original proof, reuse, difficulty, authorization and readback gates. A UI model setting or a self-review does not substitute for independent review.
 6. Update the same current record on every transition. Separate running/waiting/stopped state from scheduler enabled state, proof status and publication status.
 
 ## Acceptance

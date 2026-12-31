@@ -24,37 +24,30 @@ class Parsed(Exception):
 
 
 class DocumentedCommands(unittest.TestCase):
-    def test_challenge_examples_recover_an_empty_ordinary_list_on_the_same_desk(self):
+    def test_discovery_examples_include_challenges_in_one_call(self):
         row = {"id": "L-erdos-example", "desk": "erdos", "statement": "True", "challenge_only": True}
         for guide in (*GUIDES[:2], SKILLS / "goldbach-cli" / "SKILL.md"):
             with self.subTest(guide=guide.name), patch.object(v3_control, "build_client") as build:
                 text = guide.read_text(encoding="utf-8")
                 commands = [shlex.split(line) for line in re.findall(r"^goldbach-cli tasks .+$", text, re.M)]
-                self.assertEqual(len(commands), 2)
+                self.assertEqual(len(commands), 1)
+                self.assertIn("points_desc", commands[0])
                 self.assertIn("challenge_only", text)
-                self.assertNotIn("--explain-empty", text)
-                self.assertNotIn("--include-challenges", commands[0])
-                self.assertIn("--include-challenges", commands[1])
-                self.assertIn("--full-statement", commands[1])
-                self.assertNotIn("--compact", commands[1])
+                self.assertIn("--exclude-challenges", text)
+                self.assertIn("on paper" if guide.name == "README.md" else "纸面推演", text)
                 request = build.return_value.request
-                request.return_value = {"total": 1, "tasks": [row]}
-                for idx, (argv, expected) in enumerate(zip(commands, ([], [row]))):
-                    with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
-                        entrypoint.main()
-                    self.assertEqual(json.loads(output.getvalue())["tasks"], expected)
-                    self.assertEqual(request.call_args.args, ("GET", "/api/v1/tasks"))
-                    params = request.call_args.kwargs["params"]
-                    self.assertEqual(params["desk"], "erdos")
-                    self.assertEqual(params["ready_only"], "1")
-                    if idx == 0:
-                        self.assertEqual(params["summary"], "1")
-                        self.assertEqual(params["exclude_challenges"], "1")
-                    else:
-                        self.assertNotIn("summary", params)
-                        self.assertNotIn("exclude_challenges", params)
-                self.assertEqual(request.call_count, 2)
-                self.assertEqual(request.call_args.kwargs["params"]["limit"], 20)
+                ordinary = dict(row, id="L-erdos-ordinary", challenge_only=False)
+                request.return_value = {"total": 2, "tasks": [ordinary, row]}
+                with patch.object(sys, "argv", commands[0]), redirect_stdout(io.StringIO()) as output:
+                    entrypoint.main()
+                self.assertEqual(json.loads(output.getvalue())["tasks"], [ordinary, row])
+                self.assertEqual(request.call_count, 1)
+                self.assertEqual(request.call_args.args, ("GET", "/api/v1/tasks"))
+                params = request.call_args.kwargs["params"]
+                self.assertEqual(params["desk"], "erdos")
+                self.assertEqual(params["ready_only"], "1")
+                self.assertNotIn("exclude_challenges", params)
+                self.assertEqual(params["limit"], 20)
 
     def test_shell_examples_are_real_commands(self):
         parse = argparse.ArgumentParser.parse_args

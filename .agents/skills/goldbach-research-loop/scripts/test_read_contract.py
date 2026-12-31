@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import desk_api as api
@@ -52,6 +53,58 @@ class SurveyTests(unittest.TestCase):
                                       "GOLDBACH_PROBE_TASK": "L-do-not-patch"}, clear=True)
         env.start()
         self.addCleanup(env.stop)
+
+    def test_watcher_redacts_credentials_in_http_errors(self):
+        reader = TOKEN + r"\reader"
+        os.environ["GOLDBACH_AUTH_PASS"] = reader
+        body = {"error": f"denied: Bearer {TOKEN}", "details": [reader, 403]}
+        error = HTTPError(BASE, 403, "Forbidden", {}, Response(body))
+        with patch.object(watch.OPENER, "open", side_effect=error):
+            result = watch.http_get_json(BASE, "/api/v1/tasks", retries=1)
+        self.assertEqual(result, (403, {"error": "denied: Bearer [redacted]", "details": ["[redacted]", 403]}))
+
+    def test_watcher_masks_plain_text_in_desk_failure(self):
+        body = io.BytesIO(f"access denied for {TOKEN}".encode())
+        error = HTTPError(BASE, 401, "Unauthorized", {}, body)
+        with patch.object(watch.OPENER, "open", side_effect=error), self.assertRaises(RuntimeError) as failure:
+            watch.evaluate_desk(BASE, {"slug": "example"}, {})
+        message = str(failure.exception)
+        self.assertIn("HTTP 401", message)
+        self.assertIn("access denied for [redacted]", message)
+        self.assertNotIn(TOKEN, message)
+
+    def test_watcher_redacts_transport_error_after_retry(self):
+        reader = r"synthetic\reader's"
+        os.environ["GOLDBACH_AUTH_PASS"] = reader
+        failure = OSError(f'offline: "{reader}" {TOKEN}')
+        with patch.object(watch.OPENER, "open", side_effect=failure), patch("time.sleep") as sleep:
+            result = watch.http_get_json(BASE, "/api/v1/tasks", retries=2)
+        sleep.assert_called_once()
+        expected = OSError('offline: "[redacted]" [redacted]')
+        self.assertEqual(result, (-1, {"error": repr(expected)}))
+
+    def test_watcher_preserves_successful_task_data(self):
+        body = {"tasks": [{"statement": TOKEN}]}
+        with patch.object(watch.OPENER, "open", return_value=Response(body)):
+            self.assertEqual(watch.http_get_json(BASE, "/api/v1/tasks"), (200, body))
+
+    def test_new_candidates_are_compared_with_each_other_once(self):
+        import collision_check
+        with tempfile.TemporaryDirectory() as tmp:
+            new, corpus = Path(tmp)/"draft.json", Path(tmp)/"old.json"
+            corpus.write_text(json.dumps([{"id": "L-old", "text": "unrelated"}]))
+            rows = [{"id": "L-one", "text": "sum of squares for n = 10"},
+                    {"id": "L-two", "text": "sum of squares for n = 11"},
+                    {"id": "L-three", "text": "other"}]
+            new.write_text(json.dumps(rows))
+            out = io.StringIO()
+            with patch.object(sys, "argv", ["check", "--new", str(new), "--corpus", str(corpus)]), redirect_stdout(out):
+                self.assertEqual(collision_check.main(), 1)
+            self.assertEqual(out.getvalue().count("L-one <-> L-two"), 1)
+            self.assertEqual(out.getvalue().count("<->"), 1)
+            new.write_text(json.dumps([rows[0], rows[2]]))
+            with patch.object(sys, "argv", ["check", "--new", str(new), "--corpus", str(corpus)]), redirect_stdout(out):
+                self.assertEqual(collision_check.main(), 0)
 
     def test_compare_supports_real_batches_and_detects_reuse_of_the_same_statement(self):
         import collision_check
@@ -195,3 +248,42 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["observation"], "EMPTY_DESK")
         self.assertEqual(call.call_args.args[0], "GET")
         self.assertIn("/api/v1/tasks?", call.call_args.args[1])
+
+    def test_auth_and_publisher_send_gzip_and_decode_compressed_responses(self):
+        import gzip
+        import publish_tasks as publisher
+
+        class GzipResponse(io.BytesIO):
+            def __init__(self, value, status=200):
+                super().__init__(gzip.compress(json.dumps(value).encode("utf-8")))
+                self.status = status
+                self.headers = {"Content-Encoding": "gzip"}
+
+        def require_gzip(req, **kwargs):
+            encoding = (req.get_header("Accept-encoding") or "").lower()
+            if "gzip" not in encoding:
+                body = io.BytesIO(b'{"error":"compression_required"}')
+                raise HTTPError(req.full_url, 406, "Not Acceptable", {}, body)
+            path = urlsplit(req.full_url).path
+            if path.endswith("/whoami"):
+                return GzipResponse({"scopes": ["publish"]})
+            if path.endswith("/routes"):
+                return GzipResponse({"routes": []})
+            if path.endswith("/tasks/L-gz-1"):
+                return GzipResponse({"id": "L-gz-1", "status": "open", "desk": "five-flow"})
+            if path.endswith("/tasks/L-gz-err"):
+                err_body = GzipResponse({"error": "not_found"}, status=404)
+                raise HTTPError(req.full_url, 404, "Not Found", err_body.headers, err_body)
+            return GzipResponse({"ok": True})
+
+        with patch("urllib.request.urlopen", side_effect=require_gzip):
+            self.assertEqual(auth.routes_status(TOKEN), 200)
+            self.assertTrue(auth.whoami_can_publish(TOKEN))
+
+        client = publisher.Client(BASE, "gb_synthetic_token_0123456789")
+        with patch.object(client.opener, "open", side_effect=require_gzip), redirect_stdout(io.StringIO()):
+            client.check_scope()
+            row = client.read_task("L-gz-1")
+            self.assertEqual(row["id"], "L-gz-1")
+            with self.assertRaisesRegex(publisher.PublishError, "HTTP 404.*not_found"):
+                client.read_task("L-gz-err")

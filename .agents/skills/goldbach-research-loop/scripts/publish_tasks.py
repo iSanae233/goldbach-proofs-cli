@@ -14,9 +14,10 @@ from pathlib import Path
 
 # Historical approved-queue wrappers load this client using runpy.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import desk_response
 import mols_release_gate as release_gate
 from check_texts import check_statement
-from task_contract import validate_dependencies
+from task_contract import check_distinct_goals, check_target, validate_dependencies, validate_row
 
 
 PRODUCTION = "https://www.goldbach.tech"
@@ -75,10 +76,12 @@ def load_batch(path):
         if task_id in seen:
             raise ValueError("duplicate task ID: " + task_id)
         seen.add(task_id)
+        check_target(task)
         try:
             check_statement(task.get("statement"))
         except ValueError as exc:
             raise ValueError(f"{task_id}: {exc}") from exc
+    check_distinct_goals(tasks)
     return desk, tasks
 
 
@@ -122,9 +125,10 @@ def result_error(doc):
 
 
 class Client:
-    def __init__(self, base, token=""):
+    def __init__(self, base, token="", timeout=300):
         self.base = base
         self.token = token
+        self.timeout = timeout
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def request(self, path, body=None):
@@ -134,7 +138,7 @@ class Client:
                 release_gate.enforce(body, self.base, not preview)
             except ValueError as err:
                 raise PublishError(str(err)) from err
-        headers = {"Accept": "application/json", "User-Agent": "goldbach-research-loop/1"}
+        headers = {"Accept": "application/json", "Accept-Encoding": "gzip", "User-Agent": "goldbach-research-loop/1"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         data = None
@@ -143,14 +147,14 @@ class Client:
             headers["Content-Type"] = "application/json; charset=utf-8"
         req = urllib.request.Request(self.base + "/api/v1/" + path, data=data, headers=headers)
         try:
-            response = self.opener.open(req, timeout=30)
+            response = self.opener.open(req, timeout=self.timeout)
         except urllib.error.HTTPError as err:
             response = err
         with response:
             status = response.status
             try:
-                doc = json.loads(response.read().decode("utf-8"), object_pairs_hook=unique_fields)
-            except (UnicodeError, ValueError) as err:
+                doc = json.loads(desk_response.read_text(response), object_pairs_hook=unique_fields)
+            except (UnicodeError, ValueError, OSError, EOFError) as err:
                 raise PublishError(f"HTTP {status}: expected JSON from {path}") from err
         detail = result_error(doc)
         if not 200 <= status < 300 or detail:
@@ -254,7 +258,10 @@ def main(argv=None):
     parser.add_argument("--staging", action="store_true", help="use staging instead of production")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("whoami", help="check that your token has publish scope")
-    commands.add_parser("validate", help="check a local JSON file offline").add_argument("file")
+    val = commands.add_parser("validate", help="check a local JSON file offline")
+    val.add_argument("file")
+    val.add_argument("--strict", action="store_true",
+                     help="enforce full public-row validation (validate_row + desk/order checks)")
     read = commands.add_parser("read", help="read public task status without a token")
     read.add_argument("id")
     read.add_argument("--expect", help="compare against this exact public batch")
@@ -288,7 +295,23 @@ def main(argv=None):
         if args.command in ("validate", "publish-json"):
             desk, tasks = load_batch(args.file)
             if args.command == "validate":
-                print(f"Local JSON OK ({len(tasks)} task(s)):", task_ids(tasks))
+                validate_dependencies(tasks)
+                draft_keys = {"tier", "status_kind", "rubric_codes", "proof_basis", "target_card"}
+                is_projected = bool(desk) or all(
+                    "points_base" in t and not (draft_keys & set(t)) for t in tasks
+                )
+                if args.strict or is_projected:
+                    for task in tasks:
+                        validate_row(task)
+                    if desk and any(t.get("desk") != desk for t in tasks):
+                        raise ValueError("all rows must match the top-level desk")
+                    positions = {t["id"]: i for i, t in enumerate(tasks)}
+                    for i, task in enumerate(tasks):
+                        if any(positions.get(d, -1) >= i for d in task.get("depends_on", [])):
+                            raise ValueError("place dependencies first for " + task["id"])
+                    print(f"Local JSON OK [strict public] ({len(tasks)} task(s)):", task_ids(tasks))
+                else:
+                    print(f"Local JSON OK [draft] ({len(tasks)} task(s)):", task_ids(tasks))
                 return 0
         if args.command == "publish-json":
             # Check cross-batch dependencies and every exact envelope before credentials.

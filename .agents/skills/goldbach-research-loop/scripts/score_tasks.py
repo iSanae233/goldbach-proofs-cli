@@ -38,7 +38,8 @@ import sys
 sys.dont_write_bytecode = True          # keep the skill directory clean
 
 from desk_response import emit
-from task_contract import BANDS, project, validate_dependencies, validate_row, verify_external, scan_precedence_trap
+from task_contract import (BANDS, check_target, project, validate_dependencies, validate_row,
+                           verify_external, scan_precedence_trap)
 
 MACHINERY_PTS = {
     "simple": {"M0": 0, "M1": 0, "M2": 1, "M3": 1, "M4": 1},
@@ -91,6 +92,11 @@ def infer_status_kind(t, tier):
     sk = t.get("status_kind", "")
     if sk in ("open_conjecture", "literature_theorem", "frontier_theorem", "mathlib_provable"):
         return "literature_theorem" if sk == "frontier_theorem" else sk
+    role = t.get("role")
+    if role == "target":
+        return "open_conjecture"
+    if role in ("lemma", "endpoint", "conditional"):
+        return "literature_theorem" if tier == "research" else "mathlib_provable"
     bz = ((t.get("brief") or {}).get("zh") or "")
     be = ((t.get("brief") or {}).get("en") or "").lower()
     if ("open conjecture" in be or "开放猜想" in bz or "开放问题" in bz
@@ -209,8 +215,12 @@ def round_score(val):
     return max(1, int(round(val)))
 
 
-def score_batch(tasks):
+def score_batch(tasks, dependencies=None):
     by_id = {t["id"]: t for t in tasks}
+    proved_ext = {
+        key for key, row in (dependencies.items() if isinstance(dependencies, dict) else ())
+        if isinstance(row, dict) and row.get("id", key) == key and row.get("status") == "proved"
+    }
     out_deg = Counter()
     for t in tasks:
         for d in t.get("depends_on") or []:
@@ -223,7 +233,8 @@ def score_batch(tasks):
              for key, row in by_id.items()}
     try:
         for key in TopologicalSorter(graph).static_order():
-            depth_map[key] = max((depth_map[d] + 1 for d in graph[key]), default=0)
+            ext_base = 1 if any(d in proved_ext for d in (by_id[key].get("depends_on") or []) if d not in by_id) else 0
+            depth_map[key] = max((depth_map[d] + 1 for d in graph[key]), default=ext_base)
     except CycleError as exc:
         raise ValueError("dependency cycle in the scoring batch") from exc
 
@@ -234,7 +245,9 @@ def score_batch(tasks):
         sk = infer_status_kind(t, tier)
         subtier = infer_subtier(tier, sk)
         b_min, b_max, b_base = BANDS[subtier]
-        ind = sum(d in by_id for d in t.get("depends_on") or [])
+        local_ind = sum(d in by_id for d in t.get("depends_on") or [])
+        ext_ind = sum(d in proved_ext for d in (t.get("depends_on") or []) if d not in by_id)
+        ind = local_ind + ext_ind
         outd = out_deg[tid]
         dep_d = depth_map[tid]
 
@@ -252,13 +265,16 @@ def score_batch(tasks):
 
         rec = dict(t)
         rec["points_base"] = final_pts
+        g_detail = {"in_degree": ind, "out_degree": outd, "depth": dep_d}
+        if ext_ind:
+            g_detail["external_in_degree"] = ext_ind
         rec["scoring_breakdown"] = {
             "subtier": subtier,
             "band": [b_min, b_max],
             "base": b_base,
             "M": [m_code, m_pts],
             "Q": [q_code, q_pts],
-            "G": [g_code, g_pts, {"in_degree": ind, "out_degree": outd, "depth": dep_d}],
+            "G": [g_code, g_pts, g_detail],
             "V": [v_code, v_pts],
             "penalty_factor": r_pen,
             "raw_unclamped": raw,
@@ -383,8 +399,7 @@ def batch_envelope(rows):
     for i, row in enumerate(rows):
         if any(positions.get(dep, -1) >= i for dep in row.get("depends_on", [])):
             raise ValueError("place dependencies first for " + row["id"])
-        if row.get("role") == "target" and row.get("challenge_only") is not True:
-            raise ValueError("review challenge_only for the open target " + row["id"])
+        check_target(row)
     return {"desk": desk, "tasks": rows}
 
 
@@ -414,8 +429,10 @@ def load_records(filename, *, payload=False):
                          parse_constant=reject_constant, parse_float=finite_float)
     if isinstance(data, dict):
         if "tasks" in data:
-            if set(data) != {"tasks"}:
-                raise ValueError("only tasks is allowed in the wrapper")
+            if set(data) - {"desk", "tasks"}:
+                raise ValueError('only "desk" and "tasks" are allowed in the wrapper')
+            if "desk" in data and (not isinstance(data["desk"], str) or not data["desk"].strip()):
+                raise ValueError("invalid batch desk")
             data = data["tasks"]
         else:
             data = [data]
@@ -472,9 +489,13 @@ def main():
 
     try:
         tasks = load_records(args.tasks, payload=args.format in ("payload", "batch"))
-        scored = score_batch(tasks)
+        snapshot = None
+        if args.dependencies:
+            with open(args.dependencies, encoding="utf-8-sig") as fh:
+                snapshot = json.load(fh, object_pairs_hook=unique_object)
+        scored = score_batch(tasks, dependencies=snapshot)
         if any("G" in row.get("rubric_codes", {}) for row in tasks):
-            print("Ignoring manual G. Dependency credit is computed from this batch.", file=sys.stderr)
+            print("Ignoring manual G. Dependency credit is computed from the dependency graph.", file=sys.stderr)
     except (OSError, ValueError) as exc:
         ap.error(str(exc))
     defects = [
@@ -492,10 +513,6 @@ def main():
         emit(json.dumps(scored, ensure_ascii=False, indent=2, allow_nan=False), args.out)
     elif args.format in ("payload", "batch"):
         try:
-            snapshot = None
-            if args.dependencies:
-                with open(args.dependencies, encoding="utf-8-sig") as fh:
-                    snapshot = json.load(fh, object_pairs_hook=unique_object)
             payload = strip_for_payload(scored, snapshot)
             if args.format == "batch":
                 payload = batch_envelope(payload)

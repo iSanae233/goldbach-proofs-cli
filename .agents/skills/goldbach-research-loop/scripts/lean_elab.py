@@ -29,13 +29,30 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from desk_response import emit
 from task_contract import mask_block_comments, stub_receipt
+
+
+def resolve_lean():
+    """Find lean executable: GOLDBACH_LEAN -> PATH -> ~/.elan/bin/lean[.exe]."""
+    explicit = os.environ.get("GOLDBACH_LEAN", "").strip()
+    if explicit:
+        return os.path.abspath(explicit) if os.path.dirname(explicit) else explicit
+    found = shutil.which("lean")
+    if found:
+        return found
+    elan = Path.home() / ".elan" / "bin" / ("lean.exe" if os.name == "nt" else "lean")
+    if elan.is_file():
+        return str(elan)
+    return "lean"
+
 
 LEAN = os.environ.get("GOLDBACH_LEAN", "lean")
 
@@ -81,7 +98,7 @@ def lean_path():
 def run_lean(path, flags):
     env = dict(os.environ)
     env["LEAN_PATH"] = lean_path()
-    cmd = [os.path.abspath(LEAN) if os.path.dirname(LEAN) else LEAN] + flags + [os.path.abspath(path)]
+    cmd = [resolve_lean()] + flags + [os.path.abspath(path)]
     try:
         p = subprocess.run(cmd, cwd=repo(), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", env=env)
@@ -150,34 +167,41 @@ def batch_problems(path, text, *, raw=None, single=False):
     return problems + [f"{tid}: expected one sorry warning, got {n}" for tid, n in counts.items() if n != 1]
 
 
-def report(path, rc, text, batch=False, *, checked_bytes=None):
+def report(path, rc, text, batch=False, *, checked_bytes=None, out=print):
     nerr = sum(1 for ln in text.splitlines() if ERR.match(ln) or ln.startswith("error:"))
     warn = sum(1 for ln in text.splitlines() if re.search(r"(?:^|:\s*)warning:", ln))
-    print("%-46s rc=%-4s error-lines=%-4d warnings=%d"
-          % (os.path.basename(path), rc, nerr, warn))
+    # Preserve non-warning/non-error info output (e.g. #print axioms, #check)
+    # in --file mode before the summary line so lines[-2]/lines[-1] remain valid
+    # for check_stub_log() when a single-stub receipt is emitted.
+    if not batch and rc == 0 and nerr == 0:
+        for ln in text.splitlines():
+            if ln.strip() and not re.search(r"(?:^|:\s*)(?:warning|error):", ln):
+                out("      %s" % ln)
+    out("%-46s rc=%-4s error-lines=%-4d warnings=%d"
+        % (os.path.basename(path), rc, nerr, warn))
     if rc != 0 or nerr:
         if batch:
             for tid, errs in sorted(attribute(path, text).items()):
-                print("  ### %s" % tid)
+                out("  ### %s" % tid)
                 for e in errs[:8]:
-                    print("      %s" % e)
+                    out("      %s" % e)
         else:
             for ln in text.split("\n"):
                 if ln.strip():
-                    print("      %s" % ln)
+                    out("      %s" % ln)
     if checked_bytes is not None and Path(path).read_bytes() != checked_bytes:
-        print("  Lean source changed during the check. Rerun on the frozen file.")
+        out("  Lean source changed during the check. Rerun on the frozen file.")
         return 1
     problems = batch_problems(path, text, raw=checked_bytes) if batch else []
     for problem in problems:
-        print("  " + problem)
+        out("  " + problem)
     if rc != 0 or nerr or problems:
         return 1
     # Preserve --file diagnostics for ordinary Lean work. Only a checked
     # single placeholder or a complete marked batch gets a release receipt.
     if checked_bytes is not None and (batch or
             (warn == 1 and not batch_problems(path, text, raw=checked_bytes, single=True))):
-        print(stub_receipt(sha256(checked_bytes).hexdigest(), warn))
+        out(stub_receipt(sha256(checked_bytes).hexdigest(), warn))
     return 0
 
 
@@ -189,21 +213,29 @@ def main():
     mode.add_argument("--file")
     mode.add_argument("--batch")
     ap.add_argument("--flags", default="-DautoImplicit=false -DrelaxedAutoImplicit=false")
+    ap.add_argument("--out", help="save a new UTF-8 log file without overwriting")
     a = ap.parse_args()
 
-    print("LEAN_PATH entries:")
+    lines = []
+
+    def out(msg=""):
+        lines.append(msg)
+
+    out("LEAN_PATH entries:")
     for p in lean_path().split(os.pathsep):
-        print("  %s%s" % (p, "" if os.path.isdir(p) else "   [MISSING]"))
+        out("  %s%s" % (p, "" if os.path.isdir(p) else "   [MISSING]"))
 
     if a.probe:
         try:
-            executable = os.path.abspath(LEAN) if os.path.dirname(LEAN) else LEAN
+            executable = resolve_lean()
             v = subprocess.run([executable, "--version"], cwd=repo(), capture_output=True,
                                text=True, encoding="utf-8", errors="replace")
-            print("lean --version: %s" % (v.stdout or v.stderr).strip())
+            out("lean --version: %s" % (v.stdout or v.stderr).strip())
+            emit("\n".join(lines), a.out)
             return 0 if v.returncode == 0 else 1
         except OSError as exc:
-            print("lean --version: %s" % exc)
+            out("lean --version: %s" % exc)
+            emit("\n".join(lines), a.out)
             return 1
 
     target = a.file or a.batch
@@ -211,15 +243,19 @@ def main():
         ap.print_help()
         return 1
     if not os.path.isfile(target):
-        print("missing file: %s" % target)
+        out("missing file: %s" % target)
+        emit("\n".join(lines), a.out)
         return 1
 
     checked_bytes = Path(target).read_bytes()
     rc, text, err = run_lean(target, a.flags.split())
     if err:
-        print(err)
+        out(err)
+        emit("\n".join(lines), a.out)
         return 1
-    return report(target, rc, text, batch=bool(a.batch), checked_bytes=checked_bytes)
+    code = report(target, rc, text, batch=bool(a.batch), checked_bytes=checked_bytes, out=out)
+    emit("\n".join(lines), a.out)
+    return code
 
 
 if __name__ == "__main__":

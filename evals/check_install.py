@@ -55,9 +55,20 @@ def main():
         run(sys.executable, scripts / "check_texts.py", "--tasks", sample)
         run(sys.executable, scripts / "score_tasks.py", "--tasks", sample, "--format", "batch", "--out", "batch.json")
         run(sys.executable, scripts / "publish_tasks.py", "validate", "batch.json")
+        # Both exports must refuse a target that would enter the ordinary pool.
+        draft = json.loads(sample.read_text(encoding="utf-8"))
+        target_row = next(t for t in draft["tasks"] if t["role"] == "target")
+        del target_row["challenge_only"]
+        Path(tmp, "missing-flag.json").write_text(json.dumps(draft), encoding="utf-8")
+        for mode in ("payload", "batch"):
+            run(sys.executable, scripts / "score_tasks.py", "--tasks", "missing-flag.json",
+                "--format", mode, expect=2)
         gate = scripts / "mols_release_gate.py"
         offline = ["batch.json", "--base", "https://offline.invalid"]
         run(sys.executable, gate, "template", *offline, "--out", "review.json")
+        review = json.loads(Path(tmp, "review.json").read_text(encoding="utf-8"))
+        for item in review["tasks"].values():
+            assert item["gates"]["independent_review"]["granularity"]["decision"] == "UNKNOWN"
         hold = json.loads(run(sys.executable, gate, "preview", *offline, "--review", "review.json", expect=1))
         assert hold["status"] == "HOLD" and len(hold["blocked"]) == 2
         assert all(len(errors) > 1 and "missing authors" in errors for errors in hold["blocked"].values())

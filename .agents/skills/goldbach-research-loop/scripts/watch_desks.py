@@ -28,6 +28,32 @@ def utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _redact_error(value):
+    """Mask both process credentials after JSON decoding, including escaped text."""
+    credentials = {os.environ.get(name, "").strip() for name in ("GOLDBACH_TOKEN", "GOLDBACH_AUTH_PASS")}
+    credentials.discard("")
+    if isinstance(value, Exception):
+        value = repr(value)
+        # The surrounding message can force repr() to escape an apostrophe
+        # even when repr(secret) alone would use double quotes.
+        escaped = {repr(secret)[1:-1] for secret in credentials}
+        credentials.update(escaped)
+        credentials.update(text.replace("'", "\\'") for text in escaped)
+    secrets = sorted(credentials, key=len, reverse=True)
+
+    def scrub(item):
+        if isinstance(item, dict):
+            return {scrub(key): scrub(val) for key, val in item.items()}
+        if isinstance(item, list):
+            return [scrub(val) for val in item]
+        if isinstance(item, str):
+            for secret in secrets:
+                item = item.replace(secret, "[redacted]")
+        return item
+
+    return scrub(value) if secrets else value
+
+
 def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict]:
     url = base_url.rstrip("/") + path
     headers = {
@@ -47,20 +73,25 @@ def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict
             with e:
                 raw = read_text(e)
             if e.code in (429, 502, 503, 504) and attempt + 1 < retries:
-                time.sleep(retry_delay(e.headers, delay))
+                pause = retry_delay(e.headers, delay)
+                print(f"[watch] HTTP {e.code} on {path}; sleeping {pause:.1f}s (retry {attempt + 2}/{retries})",
+                      file=sys.stderr, flush=True)
+                time.sleep(pause)
                 delay *= 2
                 continue
             try:
                 parsed = json.loads(raw) if raw.strip() else {"raw": raw}
             except Exception:
                 parsed = {"raw": raw}
-            return e.code, parsed
+            return e.code, _redact_error(parsed)
         except Exception as e:
             if attempt + 1 < retries:
+                print(f"[watch] transport error on {path}; sleeping {delay:.1f}s (retry {attempt + 2}/{retries})",
+                      file=sys.stderr, flush=True)
                 time.sleep(delay)
                 delay *= 2
                 continue
-            return -1, {"error": repr(e)}
+            return -1, {"error": _redact_error(e)}
     return -1, {"error": "retries_exhausted"}
 
 
@@ -327,13 +358,30 @@ def evaluate_desk(base_url: str, desk_cfg: dict, prev_desk_state: dict,
         })
 
         if len(a_ids) > 0 and len(a_proved) == len(a_ids):
+            sorted_ids = sorted(set(a_ids))
             legacy = f"{slug}:route_track_a_cleared:{rid}"
-            mkey = json.dumps([slug, "cleared", rid, desk_cfg.get("active_wave"), sorted(set(a_ids))],
-                              separators=(",", ":"))
-            if legacy in prior_milestones:
-                new_milestones.discard(legacy)
-                if all(prev_map.get(t, {}).get("status") == "proved" for t in a_ids):
-                    new_milestones.add(mkey)
+            # Key per-route Track A clearance by (desk, route_id, task_set) only,
+            # never desk-level active_wave, so adding a newer wave does not re-fire
+            # already-cleared historical routes.
+            mkey = json.dumps([slug, "cleared", rid, sorted_ids], separators=(",", ":"))
+            migrated = False
+            for old_key in list(new_milestones):
+                if old_key == legacy:
+                    new_milestones.discard(old_key)
+                    migrated = True
+                    continue
+                if old_key.startswith("["):
+                    try:
+                        parsed_key = json.loads(old_key)
+                    except ValueError:
+                        continue
+                    if (isinstance(parsed_key, list) and len(parsed_key) == 5
+                            and parsed_key[0] == slug and parsed_key[1] == "cleared"
+                            and parsed_key[2] == rid and parsed_key[4] == sorted_ids):
+                        new_milestones.discard(old_key)
+                        migrated = True
+            if migrated and all(prev_map.get(t, {}).get("status") == "proved" for t in a_ids):
+                new_milestones.add(mkey)
             if mkey not in new_milestones:
                 triggers.append({
                     "priority": "P2",
@@ -413,11 +461,13 @@ def determine_overall_action(triggers: list[dict]) -> str:
 
 
 def render_markdown(report: dict) -> str:
+    reint_action = report.get("reintegration_action", report["overall_action"])
     lines = [
         "# Goldbach Desk Watch — Latest Community Progress Report",
         "",
         f"- **Checked (UTC)**: `{report['checked_utc']}`",
-        f"- **Overall Action**: **`{report['overall_action']}`**",
+        f"- **Reintegration Action**: **`{reint_action}`**",
+        f"- **Overall Action (legacy compat)**: **`{report['overall_action']}`**",
         f"- **Triggers Fired**: `{len(report['triggers'])}` (`P0={report['counts']['P0']}, P1={report['counts']['P1']}, P2={report['counts']['P2']}, P3={report['counts']['P3']}`)",
         "",
         "## Watched Desks Summary",
@@ -447,7 +497,12 @@ def render_markdown(report: dict) -> str:
     lines.append("## Triggered Events & Next Actions")
     lines.append("")
     if not report["triggers"]:
-        lines.append("- No status transitions since previous baseline (`overall_action = NONE`).")
+        if reint_action != "NONE":
+            lines.append(
+                f"- No new status transitions since previous baseline, but pending reintegration remains (`reintegration_action = {reint_action}`, legacy `overall_action = {report['overall_action']}`)."
+            )
+        else:
+            lines.append("- No status transitions since previous baseline (`reintegration_action = NONE`).")
     else:
         for t in report["triggers"]:
             lines.append(
@@ -500,11 +555,11 @@ def state_lock(state_path):
         yield
 
 
-def atomic_json(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as f:
+def atomic_text(path, text):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8", newline="\n") as f:
         try:
             name = pathlib.Path(f.name)
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         except BaseException:
@@ -515,6 +570,10 @@ def atomic_json(path, data):
         os.replace(name, path)
     finally:
         name.unlink(missing_ok=True)
+
+
+def atomic_json(path, data):
+    atomic_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def local_reintegration(state_path, state, request):
@@ -545,9 +604,16 @@ def main() -> int:
     ops = ap.add_mutually_exclusive_group()
     ops.add_argument("--pending", action="store_true", help="List pending local reintegration; no network")
     ops.add_argument("--reintegrate", help="Apply a local record JSON to existing watch-state; no network")
+    ap.add_argument("--desk", help="Filter --pending output to one desk slug")
+    ap.add_argument("--include-retired", action="store_true",
+                    help="Include desks present in watch-state.json but removed from active cfg['desks'] in --pending")
+    ap.add_argument("--summary", action="store_true",
+                    help="Compact per-desk pending counts instead of full entries (with --pending)")
     args = ap.parse_args()
     if args.dry_run and args.reintegrate:
         ap.error("--dry-run does not allow updating reintegration")
+    if (args.desk or args.include_retired or args.summary) and not args.pending:
+        ap.error("--desk, --include-retired, and --summary require --pending")
 
     cfg_path = pathlib.Path(args.config)
     watch_dir = cfg_path.parent
@@ -577,19 +643,37 @@ def main() -> int:
     start_state = state_bytes()
     state = json.loads(start_state) if start_state else {"schema_version": 1, "desks": {}}
     if args.pending:
-        print(json.dumps({slug: {k: v for k, v in d.get("reintegrations", {}).items()
-                                if v["status"] not in TERMINAL}
-                          for slug, d in state.get("desks", {}).items()}, ensure_ascii=False, indent=2))
+        configured_slugs = [d["slug"] for d in cfg.get("desks", [])]
+        configured_set = set(configured_slugs)
+        state_desks = state.get("desks", {})
+        if args.include_retired:
+            slugs = list(state_desks.keys())
+        else:
+            slugs = [s for s in state_desks if s in configured_set]
+        if args.desk:
+            slugs = [s for s in slugs if s == args.desk]
+        pending_map = {
+            slug: {k: v for k, v in state_desks[slug].get("reintegrations", {}).items()
+                   if v["status"] not in TERMINAL}
+            for slug in slugs
+        }
+        if args.summary:
+            print(json.dumps({slug: len(items) for slug, items in pending_map.items()},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(pending_map, ensure_ascii=False, indent=2))
         return 0
 
     next_state = {"schema_version": 1, "last_run_utc": utc_now(), "desks": dict(state.get("desks", {}))}
     desk_summaries = []
     all_triggers = []
 
-    for i, desk_cfg in enumerate(cfg.get("desks", [])):
+    active_desks = cfg.get("desks", [])
+    for i, desk_cfg in enumerate(active_desks):
         if i > 0:
             time.sleep(2.5)
         slug = desk_cfg["slug"]
+        print(f"[watch] ({i + 1}/{len(active_desks)}) polling {slug}...", file=sys.stderr, flush=True)
         prev_desk_state = state.get("desks", {}).get(slug)
         if prev_desk_state is None or "tasks" not in prev_desk_state:
             prev_desk_state = {**load_initial_desk_state(desk_cfg, watch_dir), **(prev_desk_state or {})}
@@ -619,17 +703,17 @@ def main() -> int:
     }
 
     md_text = render_markdown(report)
-    report_json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    report_md_path.write_text(md_text, encoding="utf-8")
-
     if not args.dry_run:
         with state_lock(state_path):
             if state_bytes() != start_state:
                 raise RuntimeError("watch-state changed during polling; existing reintegration preserved; retry")
             atomic_json(state_path, next_state)
+        atomic_json(report_json_path, report)
+        atomic_text(report_md_path, md_text)
         hist_line = {
             "checked_utc": report["checked_utc"],
-            "overall_action": overall_action,
+            "reintegration_action": overall_action,
+            "overall_action": report["overall_action"],
             "counts": counts,
             "desks": {
                 d["slug"]: {
@@ -645,8 +729,14 @@ def main() -> int:
         }
         with history_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(hist_line, ensure_ascii=False) + "\n")
+    else:
+        atomic_json(report_json_path, report)
+        atomic_text(report_md_path, md_text)
 
-    print(f"WATCH_OK checked_utc={report['checked_utc']} overall_action={overall_action} triggers={counts}")
+    print(
+        f"WATCH_OK checked_utc={report['checked_utc']} reintegration_action={overall_action} "
+        f"overall_action={report['overall_action']} triggers={counts}"
+    )
     for d in desk_summaries:
         print(
             f"  {d['slug']}: total={d['total_tasks']} proved={d['proved_tasks']} open={d['open_tasks']} "

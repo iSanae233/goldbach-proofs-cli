@@ -137,7 +137,7 @@ class UserJourneys(unittest.TestCase):
         return result
 
     def test_shortlist_prepare_preflight_upload_and_recover_with_a_moved_file(self):
-        listing = json.loads(self.invoke("tasks", "--problem", "erdos", "--ready-only", "--compact",
+        listing = json.loads(self.invoke("tasks", "--exclude-challenges", "--problem", "erdos", "--ready-only", "--compact",
                                          "--limit", "1").stdout)
         self.assertEqual([t["id"] for t in listing["tasks"]], [ID])
         self.assertEqual([call[2]["offset"] for call in self.site.calls], ["0", "1"])
@@ -167,7 +167,8 @@ class UserJourneys(unittest.TestCase):
         self.assertEqual(json.loads(self.invoke(*args, "--status").stdout)["state"], "accepted")
         self.assertEqual([(method, path) for method, path, *_ in self.site.calls], [
             ("GET", "/api/v1/tasks"), ("GET", "/api/v1/tasks"), ("GET", "/api/v1/tasks/" + ID),
-            ("POST", DESK + "prepare-task"), ("POST", DESK + "prepare-task"), ("POST", DESK + "prepare-task"),
+            ("POST", DESK + "prepare-task"), ("GET", "/api/v1/agent-exchange/entries"),
+            ("POST", DESK + "prepare-task"), ("POST", DESK + "prepare-task"),
             ("POST", DESK + "submit-direct"), ("PUT", "/upload"), ("POST", DESK + "status"),
         ])
         register, upload, status = self.site.calls[-3:]

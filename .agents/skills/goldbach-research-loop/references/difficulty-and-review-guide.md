@@ -12,19 +12,19 @@
 
 先定轨道：合格 Track B 固定为**研究级**（不合格开放断言直接退回）；Track A 按以下顺序判定，`conditional` 仅评估显式蕴含式自身的证明工作量：
 
-1. 需要 Mathlib **及全站已验证模块库**（`https://www.goldbach.tech/verified-imports.json`、`lean/ResearchSupport/`、`lean/Conjectures/`，各猜想成果可跨台直接 `import`）均尚未覆盖的解析/代数大工具 → **研究级**（若 GRH/ERH、Bombieri–Vinogradov、Selberg–Delange、ABC/Vojta/Beal/Merel、MRT、Linnik/圆法等重型工具已在库中可导入，应直接复用并按实际剩余证明量定级，勿误判为“缺工具”）。
-2. 本身就是文献主定理或渐近式（含未显式常数）→ **研究级**。
+1. 需要 Mathlib **及全站已验证模块库**（`https://www.goldbach.tech/verified-imports.json`、`lean/ResearchSupport/`、`lean/Conjectures/`，各猜想成果可跨台直接 `import`）均尚未覆盖的解析、代数、组合或图论大工具 → **研究级**（若 GRH/ERH、Bombieri–Vinogradov、Selberg–Delange、ABC/Vojta/Beal/Merel、MRT、Linnik/圆法等重型工具已在库中可导入，应直接复用并按实际剩余证明量定级，勿误判为“缺工具”）。
+2. 需要完整形式化文献主定理、渐近式、复杂有限阶排除或组合证书引擎（包括图论与正交拉丁方）→ **研究级**。结合已有模块判断实际缺口，不能仅按领域定级。
 3. 需要非平凡策略或引理链（局部障碍完整刻画、先自证辅助引理、反例不可表示性）→ **困难**。
 4. 需要 2–4 步策略组合或将文献断言改写为 Mathlib 形式（Finset 乘积分解、分类讨论、范数判据改写）→ **中等**。
 5. 否则（定义展开、有限分类、单步恒等式、现成引理直接可用）→ **简单**。
 
 ### 1.2 四档判据表
 
-| 档位 | 判据 | 预计规模 | Mathlib 依赖 | 收尾方式 |
+| 档位 | 判据 | 预计规模与独立用途 | Mathlib 依赖 | 收尾方式 |
 |---|---|---|---|---|
-| **简单** | 定义展开、有限分类、一维计数恒等式、单步模运算 | 10–40 行 | 有直接引理 | `ring` / `norm_num` / `decide` / `omega` |
-| **中等** | 2–4 步策略组合；改写文献断言为 Mathlib 形式；小辅助引理 | 40–150 行 | 有引理需组合 | 分类讨论 + 已知引理 |
-| **困难** | 非平凡策略或引理链；反例不可表示性；显式见证 + 不可约性验证 | 150–400 行 | 需自建中间引理 | 引理链 |
+| **简单** | 定义展开、有限分类、一维计数恒等式、单步模运算 | 10–40 行。默认并入上层定理，跨路线共享的接口可单列 | 有直接引理 | `ring` / `norm_num` / `decide` / `omega` |
+| **中等** | 2–4 步策略组合；改写文献断言为 Mathlib 形式；小辅助引理 | 40–150 行。先按[整波规划](decomposition-deliverables.md#社区开工与整波规划)检查是否应合并 | 有引理需组合 | 分类讨论 + 已知引理 |
+| **困难** | 非平凡策略或完整引理链；反例不可表示性；显式见证 + 不可约性验证 | 150–400 行 | 需自建中间引理 | 引理链 |
 | **研究级** | A：已有完整证明的主定理/渐近式或缺关键形式化工具；B：紧致开放目标 | A 写明形式化缺口；B 不承诺规模 | 逐项列输入与缺失工具 | A 依完整证明形式化（必要时显式条件式）；B 按正反标准攻关；禁用不受信公理 |
 
 ### 1.3 常见边界判例
@@ -135,9 +135,9 @@ theorem <ModuleCamel> :
 
 #### 使用同一份审阅页
 
-1. 冻结每个实际请求。通用格式为 `{"tasks":[...]}`，按部署需要保留外层 `desk`，各行也须标明同一题台。`publish-json` 将单题或数组包装为 `tasks`，按指定批量分组。生成模板时使用**包装、分组后的实际请求**。每组离线运行 `python scripts/mols_release_gate.py template BODY.json --base SITE`。十阶 MOLS 用 `mols-release-v1`，其余用 `research-release-v1`。模板只含 UNKNOWN。同一站点的多批可合并各自模板的 `tasks` 映射，保留每批指纹和完整原证据。
+1. 冻结每个实际请求。通用格式为 `{"tasks":[...]}`，按部署需要保留外层 `desk`，各行也须标明同一题台。`publish-json` 将单题或数组包装为 `tasks`，按指定批量分组。生成模板时使用**包装、分组后的实际请求**。每组离线运行 `python scripts/mols_release_gate.py template BODY.json --base SITE --out review.json`。十阶 MOLS 用 `mols-release-v1`，其余用 `research-release-v1`。模板只含 UNKNOWN。同一站点的多批可合并各自模板的 `tasks` 映射，保留每批指纹和完整原证据。
 2. 填实际作者、门项、核对人、实核 UTC、判断和证据路径及 SHA-256。非作者甲在 `independent_review` 核数学和公开可开工性，另一名非作者在 `dedupe` 核四源查重、真实依赖与净价值。保留整波复核位置。通用 `scope.scope` 至少填 `object/version/mapping`，涉及分层证据时按实际范围填全。其余键沿用[审阅字段说明](mols-execution.md#2-用实际发布客户端而不是绕开它)第 2–5 项。五档用 `simple/medium/hard/research_theorem/research_open`。B 的分流证据必须对应本台。旧记录只复核指纹或要求改变的门，不能自动补签。 涉及批外前置时复用[全状态快照](task-scoring-rubric.md#双轨与评分映射)核对已证版本。
-3. 把 `GOLDBACH_RELEASE_REVIEW` 指向该页。离线跑 `python scripts/mols_release_gate.py preview BODY.json --base SITE`。过门后才可在授权内进行线上预演。将原始同步回执或同作业受理及终态文件绑定到 `preview`，再用相同命令把 `preview` 换成 `commit` 做离线检查。预演和回读均按下节比对。缺字段或有差异就保留待核。未过门的题不能混发，合格项如需重组仅重绑改变的门。
+3. 把 `GOLDBACH_RELEASE_REVIEW` 指向该页。离线跑 `python scripts/mols_release_gate.py preview BODY.json --base SITE --review review.json`。过门后才可在授权内进行线上预演。将原始同步回执或同作业受理及终态文件绑定到 `preview`，再用相同命令把 `preview` 换成 `commit` 做离线检查。预演和回读均按下节比对。缺字段或有差异就保留待核。未过门的题不能混发，合格项如需重组仅重绑改变的门。
 4. 正式写入须在已有授权覆盖范围内。按依赖顺序用 `desk_api.py post BODY.json --commit`，或在对应站点用 `publish_tasks.py publish-json BODY.json --publish`。后者核对已审预演，避免重复排队。异步仅续查原作业，终态通过后再回读。离线脚本无法认证实际身份、授权真实性、外部依赖已证明或数学结论。
 
 ### 4.4 回读校验

@@ -76,6 +76,8 @@ class Release(unittest.TestCase):
              "plain_statement": ({"en": "[Difficulty: research-level] synthetic", "zh": "【难度：研究级】离线样例"}
                                  if role == "target" else {"en": "[Difficulty: hard] synthetic", "zh": "【难度：困难】离线样例"}),
              "brief": {"en": "synthetic", "zh": "离线样例"}}
+        if role == "target":
+            t["challenge_only"] = True
         body = {"desk": desk, "tasks": [t]}
         doc = gate.skeleton(body, BASE)
         rec = doc["tasks"][t["id"]]
@@ -84,6 +86,10 @@ class Release(unittest.TestCase):
             check.update(status="PASS", reviewer="SyntheticReviewer", checked_at=AT,
                          judgment="Synthetic affirmative attestation", evidence=[self.ref(self.note)])
         gs = rec["gates"]
+        gs["independent_review"]["granularity"] = {
+            "decision": "KEEP", "parent_effect": "excludes the synthetic exceptional case",
+            "why_separate": "both synthetic routes consume this result",
+            "wave_sha256": self.ref(self.note)["sha256"]}
         gs["dedupe"]["reviewer"] = "SecondReviewer"
         gs["scope"]["scope"] = scoped()
         e = self.ref(self.note)["sha256"]
@@ -120,6 +126,67 @@ class Release(unittest.TestCase):
 
     def checks(self, body, commit=True):
         return gate.issues(body, BASE, commit, self.file, NOW)
+
+    def test_granularity_review_blocks_both_clients_before_network(self):
+        for desk in ("goldbach", "mols-ten"):
+            doc, body, gates = self.fixture(desk=desk)
+            review = gates["independent_review"]
+            keep = review.pop("granularity")
+            for plan in (None, dict(keep, decision="MERGE"), dict(keep, why_separate=" "),
+                         dict(keep, parent_effect="")):
+                if plan is not None:
+                    review["granularity"] = plan
+                self.save(doc, body)
+                with self.subTest(desk=desk, plan=plan), patch.dict(os.environ, {
+                        "GOLDBACH_RELEASE_REVIEW": str(self.file), "GOLDBACH_BASE": BASE}):
+                    client = publisher.Client(BASE)
+                    with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")), \
+                            patch.object(client.opener, "open", side_effect=AssertionError("unexpected network")):
+                        code, reason = desk_api.call("POST", "/api/v1/tasks", body, dry_run=True, tok="offline")
+                        self.assertEqual(code, -1)
+                        self.assertIn("granularity", reason)
+                        with self.assertRaisesRegex(publisher.PublishError, "granularity"):
+                            client.request("tasks", body)
+
+    def test_wave_plan_is_bound_across_requests(self):
+        doc, body, gates = self.fixture(desk="goldbach")
+        wave = self.root / "whole-wave.md"
+        wave.write_text("first request and remaining candidates")
+        ref = self.ref(wave)
+        dedupe = gates["dedupe"]
+        dedupe["evidence"].append(ref)
+        batch = next(row for row in dedupe["dedupe"]["sources"] if row["source"] == "batch")
+        batch["evidence_sha256"] = [ref["sha256"]]
+        self.save(doc, body)
+        with self.assertRaisesRegex(ValueError, "wave_sha256"):
+            gate.enforce(body, BASE, False, self.file)
+        gates["independent_review"]["granularity"]["wave_sha256"] = ref["sha256"]
+        self.save(doc, body)
+        gate.enforce(body, BASE, True, self.file)
+        wave.write_text("another candidate added in the next request")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            gate.enforce(body, BASE, True, self.file)
+
+    def test_separation_judgment_is_bound_to_peer_goals(self):
+        doc, body, _ = self.fixture(desk="goldbach")
+        task, = body["tasks"]
+        body["tasks"].append(dict(task, id="L-peer", statement="by exact 1 = 1"))
+        task_id = task["id"]
+        old = doc["tasks"][task_id]["gates"]
+        new = gate.skeleton(body, BASE)["tasks"][task_id]["gates"]
+        for name in ("independent_review", "dedupe"):
+            self.assertNotEqual(old[name]["fingerprint"], new[name]["fingerprint"])
+        self.assertEqual(old["lean"]["fingerprint"], new["lean"]["fingerprint"])
+        for field, value in (("brief", {"zh": "修改用途", "en": "Different consumer"}),
+                             ("source", "https://offline.invalid/revised")):
+            changed = deepcopy(body)
+            changed["tasks"][1][field] = value
+            updated = gate.skeleton(changed, BASE)["tasks"][task_id]["gates"]
+            for name in ("independent_review", "dedupe"):
+                with self.subTest(field=field, gate=name):
+                    self.assertNotEqual(new[name]["fingerprint"], updated[name]["fingerprint"])
+        self.assertIn("independent_review: stale", str(
+            gate.issues(body, BASE, False, self.file, NOW, all_desks=True)[task_id]))
 
     def test_double_review_and_general_desk_before_network(self):
         for desk in ("mols-ten", "goldbach"):

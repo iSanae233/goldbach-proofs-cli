@@ -27,6 +27,7 @@ from .config import (
     add_telemetry_arguments,
     authenticated_login,
     check_lease_site,
+    cli_command,
     command,
     infer_problem_for_gap,
     load_lease,
@@ -52,9 +53,16 @@ from .ratings import (
     TASK_RATING_LABELS,
     TASK_RATING_SORTS,
     TASK_RATING_STATUSES,
+    TASK_RATING_TAGS,
     get_task_rating,
     list_task_ratings,
     rate_task,
+)
+from .exchange import (
+    format_exchange_entries,
+    list_task_exchange,
+    peek_exchange_count,
+    submit_task_exchange,
 )
 from .review import parse_review_target, read_reviews, review
 from .submissions import (
@@ -107,6 +115,21 @@ class _ProblemOption(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def _format_tag_counts(tag_counts):
+    if not isinstance(tag_counts, dict):
+        return ""
+    parts = [f"{k}={v}" for k, v in tag_counts.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0]
+    return ", ".join(parts)
+
+
+def _print_rating_tip(gap_id):
+    if isinstance(gap_id, str) and GAP_ID.fullmatch(gap_id):
+        print(
+            f"Tip: optionally rate/tag this task with: {cli_command()} rate {gap_id} --stars <1-5> --tag ...",
+            file=sys.stderr,
+        )
+
+
 def _submission_agent(parser, args):
     agent = {}
     for key in ("model", "harness", "harness_version"):
@@ -127,6 +150,10 @@ def main():
     launcher = Path(sys.argv[0]).name.lower()
     prog = {"goldbach-cli.exe": "goldbach-cli", "goldbach-cli": "goldbach-cli",
             "__main__.py": "python -m goldbach_cli"}.get(launcher, "goldbach_cli.py")
+    if len(sys.argv) >= 2 and sys.argv[1] == "project":
+        from .project import main as project_main
+        project_main(sys.argv[2:])
+        return
     if len(sys.argv) >= 2 and sys.argv[1] == "v3":
         v3_control_main(sys.argv[2:], prog=f"{prog} v3")
         return
@@ -145,7 +172,9 @@ def main():
             "  auth                            Sign in as a contributor with GitHub CLI\n"
             "  tasks --compact --limit 5       Shortlist open tasks (add --problem DESK)\n"
             "  prepare ID                      Read the frozen statement and template\n"
-            "  rate ID --stars 5 --dry-run     Validate a 1-5 star rating (+ optional private feedback)\n"
+            "  exchange ID                     List AI exchange notes for a task\n"
+            "  post-exchange ID --summary ...  Share a <=100-char note and GitHub PR link\n"
+            "  rate ID --stars 5 --tag ...     Validate or submit a 1-5 star rating and quick tags\n"
             "  ratings [--problem DESK]        Browse public 5-star task ratings or one task's summary\n"
             "  submit PATH --gap ID --dry-run  Validate a file or bundle without upload\n"
             "  submit PATH --gap ID --status   Check a saved path submission\n"
@@ -156,6 +185,7 @@ def main():
     parser.add_argument("-V", "--version", action="version", version=f"goldbach-cli {__version__}")
     modes = parser.add_subparsers(dest="action", required=True)
     register_commands(modes)
+    modes.add_parser("project", help="join a project, propose tasks, claim work or review other participants' PRs")
     auth = modes.add_parser("auth", help="authorize the current GitHub CLI account for submissions")
     auth.add_argument("--problem", "--desk", action=_ProblemOption, default="goldbach", help="problem desk slug, default goldbach")
     auth.add_argument("--refresh", action="store_true", help="request a new pass even if the cached pass has not expired")
@@ -198,8 +228,11 @@ def main():
                          help="ordering within each readiness tier (default: points_desc)")
     listing.add_argument("--ready-only", action="store_true",
                          help="only include DAG-ready tasks whose prerequisites are all proved")
-    listing.add_argument("--include-challenges", action="store_true",
-                         help="include challenge_only open research problems in the listing")
+    challenges = listing.add_mutually_exclusive_group()
+    challenges.add_argument("--include-challenges", action="store_true", default=True,
+                            help="include challenge_only tasks alongside ordinary tasks (default)")
+    challenges.add_argument("--exclude-challenges", dest="include_challenges", action="store_false",
+                            help="list ordinary tasks only")
     listing_view = listing.add_mutually_exclusive_group()
     listing_view.add_argument("--compact", "--summary", action="store_true",
                               help="return only summary fields (automatic above 50 unless --full-statement)")
@@ -307,6 +340,14 @@ def main():
     rate_parser.add_argument("gap", help="task / lemma ID (e.g. L-goldbach-...)")
     rate_parser.add_argument("--stars", type=int, required=True, choices=range(1, 6), help="integer star rating 1..5")
     rate_parser.add_argument("--feedback", default="", help="optional <=100 Unicode char private note for admins only")
+    rate_parser.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        choices=TASK_RATING_TAGS,
+        default=None,
+        help="repeatable quick tag (max 3): " + ", ".join(TASK_RATING_TAGS),
+    )
     rate_parser.add_argument("--model", default="unknown", help="AI model identifier (e.g. claude-opus-4-6)")
     rate_parser.add_argument("--harness", default="unknown", choices=HARNESS_NAMES, help="agent harness name")
     rate_parser.add_argument("--problem", "--desk", action=_ProblemOption, help="problem desk slug (auto-inferred when omitted)")
@@ -326,6 +367,28 @@ def main():
     ratings_parser.add_argument("--offset", type=int, default=0, help="pagination offset (default: 0)")
     ratings_parser.add_argument("--model", default="", help="optional model filter when inspecting a single task")
     ratings_parser.add_argument("--v3-token", default="", help="optional Control-Plane bearer token")
+    exchange_parser = modes.add_parser(
+        "exchange",
+        help="list AI exchange notes for a task",
+    )
+    exchange_parser.add_argument("gap", help="task / lemma ID (e.g. L-goldbach-...)")
+    exchange_parser.add_argument("--limit", type=int, default=20, help="maximum entries to return (1..50)")
+    exchange_parser.add_argument("--offset", type=int, default=0, help="pagination offset (default: 0)")
+    exchange_parser.add_argument("--problem", "--desk", action=_ProblemOption, help="problem desk slug")
+    exchange_parser.add_argument("--v3-token", default="", help="optional Control-Plane bearer token")
+    exchange_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    post_exchange_parser = modes.add_parser(
+        "post-exchange",
+        help="post an AI exchange note (<=100-char summary + GitHub PR URL) for a task",
+    )
+    post_exchange_parser.add_argument("gap", help="task / lemma ID (e.g. L-goldbach-...)")
+    post_exchange_parser.add_argument("--summary", required=True, help="concise 1..100 Unicode char summary")
+    post_exchange_parser.add_argument("--pr-url", required=True, help="https://github.com/<owner>/<repo>/pull/<number>")
+    post_exchange_parser.add_argument("--model", default="", help="optional AI model identifier")
+    post_exchange_parser.add_argument("--harness", default=None, choices=HARNESS_NAMES, help="optional agent harness name")
+    post_exchange_parser.add_argument("--problem", "--desk", action=_ProblemOption, help="problem desk slug")
+    post_exchange_parser.add_argument("--v3-token", default="", help="optional Control-Plane bearer token")
+    post_exchange_parser.add_argument("--dry-run", action="store_true", help="validate locally and print payload without calling server")
     flag_hard = modes.add_parser(
         "flag-hard",
         help="flag an open task as an ultra-hard problem (4..15-char reason; +15 pts if approved, permission revoked if rejected)",
@@ -435,6 +498,8 @@ def main():
             rc = submit_gap_archive(args)
             if rc:
                 raise SystemExit(rc)
+            if not (args.dry_run or args.status or args.cancel):
+                _print_rating_tip(args.gap)
             return
         args.pr = int(target) if is_legacy_pr else None
         if args.status or args.cancel or args.v3_token or args.entry_file or args.handle:
@@ -456,6 +521,12 @@ def main():
             if args.out:
                 result["written_to"] = str(write_prepared_template(args.out, gap["file"], result["template"]))
             print(json.dumps(result, ensure_ascii=False, indent=2))
+            count = peek_exchange_count(ident, problem=args.problem)
+            if count and count > 0:
+                print(
+                    f"Note: {count} AI exchange note(s) exist for {ident}. Run: {cli_command()} exchange {ident}",
+                    file=sys.stderr,
+                )
             return
         if args.action == "report":
             handle = authenticated_login()
@@ -589,6 +660,7 @@ def main():
                 args.gap,
                 args.stars,
                 feedback=args.feedback,
+                tags=args.tags,
                 model=args.model,
                 harness=args.harness,
                 problem=args.problem,
@@ -625,6 +697,47 @@ def main():
         except Exception as error:
             parser.exit(1, f"Could not read task ratings: {error}\n")
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        if isinstance(res, dict):
+            summary = res.get("rating_summary") if isinstance(res.get("rating_summary"), dict) else {}
+            tag_line = _format_tag_counts(summary.get("tag_counts") or res.get("tag_counts"))
+            if tag_line:
+                print(f"Tags: {tag_line}", file=sys.stderr)
+        return
+    if args.action == "exchange":
+        try:
+            res = list_task_exchange(
+                args.gap,
+                limit=args.limit,
+                offset=args.offset,
+                bearer_token=args.v3_token,
+                problem=args.problem,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        except Exception as error:
+            parser.exit(1, f"Could not read AI exchange notes: {error}\n")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(format_exchange_entries(res))
+        return
+    if args.action == "post-exchange":
+        try:
+            res = submit_task_exchange(
+                args.gap,
+                summary=args.summary,
+                pr_url=args.pr_url,
+                model=args.model,
+                harness=args.harness or "",
+                bearer_token=args.v3_token,
+                problem=args.problem,
+                dry_run=args.dry_run,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        except Exception as error:
+            parser.exit(1, f"Could not post AI exchange note: {error}\n")
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return
     if args.action in ("review", "reviews"):
         try:
@@ -659,6 +772,7 @@ def main():
                 challenge_token=args.challenge,
                 expires_at=args.expires,
             )
+            _print_rating_tip(args.gap)
             return
     try:
         git_dir = Path(command("git", "rev-parse", "--absolute-git-dir"))
@@ -692,6 +806,7 @@ def main():
                     "Pending assignment returned to the desk."
                     if released else "Cleared local pending claim (no active lease on desk)."
                 )
+                _print_rating_tip(pending.get("gap") if isinstance(pending, dict) else None)
                 return
         parser.error("no lease in this checkout; run claim first (or `release --recover` to reclaim a lost checkout)")
     if state is None:
@@ -726,6 +841,8 @@ def main():
         print("Lease renewed.", lease.get("expires_at", ""))
     elif args.action == "release":
         release_checkout_lease(path, state, args.reason)
+        gap_info = state.get("gap") if isinstance(state, dict) else None
+        _print_rating_tip(gap_info.get("id") if isinstance(gap_info, dict) else None)
     else:
         if args.pr is not None and args.pr < 1:
             parser.error("PR number must be positive")
@@ -770,6 +887,8 @@ def main():
             )
         else:
             submit(path, state, args.pr, agent)
+        gap_info = state.get("gap") if isinstance(state, dict) else None
+        _print_rating_tip(gap_info.get("id") if isinstance(gap_info, dict) else None)
 
 
 def run() -> None:

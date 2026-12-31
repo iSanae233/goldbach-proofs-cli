@@ -12,7 +12,8 @@ def utf8_output():
 
 def read_text(response):
     raw = response.read()
-    if getattr(response, "headers", {}).get("Content-Encoding", "").strip().lower() == "gzip":
+    headers = getattr(response, "headers", None) or {}
+    if raw and headers.get("Content-Encoding", "").strip().lower() == "gzip":
         raw = gzip.decompress(raw)
     return raw.decode("utf-8", "replace")
 

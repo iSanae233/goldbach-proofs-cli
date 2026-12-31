@@ -178,7 +178,11 @@ def validate_bundle(
                                       verified_modules=verified_modules, prefixes=import_prefixes):
                     errors.append(f"{rel}:{number}: import {mod!r} is not allowed")
 
-        errors.extend(check_source_guards(text, len(raw), label=rel, max_file_bytes=max_file_bytes))
+        errors.extend(check_source_guards(
+            text, len(raw), label=rel, max_file_bytes=max_file_bytes,
+            target_module=entry_mod if rel == entry else None,
+            expected_statement=expected_statement, kind=kind,
+        ))
         if rel == entry:
             message = theorem_target_error(text, entry_mod, expected_statement, kind, strict=True)
             if message:

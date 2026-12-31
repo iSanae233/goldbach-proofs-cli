@@ -22,6 +22,15 @@ from . import v3_control
 TASK_RATING_MIN_STARS = 1
 TASK_RATING_MAX_STARS = 5
 TASK_RATING_FEEDBACK_MAX_CHARS = 100
+TASK_RATING_MAX_TAGS = 3
+TASK_RATING_TAGS = (
+    "missing_premise",
+    "missing_deps",
+    "dead_end_route",
+    "heavy_compute",
+    "clear_statement",
+    "good_entry",
+)
 _INVISIBLE_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 TASK_RATING_LABELS = (
     "all",
@@ -58,6 +67,27 @@ def validate_rating_feedback(raw: Any) -> str:
     return collapsed
 
 
+def validate_rating_tags(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("tags must be a list or tuple of tag strings")
+    clean: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"invalid tag {item!r}; choose from {', '.join(TASK_RATING_TAGS)}")
+        tag = item.strip()
+        if tag not in TASK_RATING_TAGS:
+            raise ValueError(f"invalid tag {item!r}; choose from {', '.join(TASK_RATING_TAGS)}")
+        if tag not in seen:
+            seen.add(tag)
+            clean.append(tag)
+    if len(clean) > TASK_RATING_MAX_TAGS:
+        raise ValueError(f"at most {TASK_RATING_MAX_TAGS} tags allowed (got {len(clean)})")
+    return clean
+
+
 def _rating_client(*, bearer_token: str = "", require_auth: bool = False, problem: str = "goldbach"):
     token = (bearer_token or "").strip()
     site_url = config.SITE
@@ -74,6 +104,7 @@ def rate_task(
     stars: int,
     *,
     feedback: str = "",
+    tags: list[str] | tuple[str, ...] | None = None,
     model: str = "",
     harness: str = "",
     problem: str | None = None,
@@ -87,6 +118,7 @@ def rate_task(
         raise ValueError("invalid Goldbach task ID")
     clean_stars = validate_rating_stars(stars)
     clean_feedback = validate_rating_feedback(feedback)
+    clean_tags = validate_rating_tags(tags)
     clean_model = normalize_identifier(model, "model") if str(model or "").strip() else ""
     clean_harness = ""
     if str(harness or "").strip():
@@ -97,6 +129,7 @@ def rate_task(
     payload = {
         "stars": clean_stars,
         "feedback": clean_feedback,
+        "tags": clean_tags,
         "rater_type": "ai",
         "source_channel": source_channel,
         "model": clean_model,

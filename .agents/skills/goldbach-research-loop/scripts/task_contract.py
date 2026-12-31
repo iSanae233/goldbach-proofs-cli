@@ -23,11 +23,20 @@ ROLES = {"lemma", "endpoint", "conditional", "target"}
 
 def scan_precedence_trap(stmt, *, strict=False):
     """Cheap structural screen. Only locked Lean can establish well-typedness."""
-    body = re.sub(r"--[^\n]*|/\-.*?\-/", "", stmt or "", flags=re.S)
+    text = stmt or ""
+    try:
+        body = mask_block_comments(text)
+    except ValueError:
+        if strict:
+            raise
+        body = re.sub(r"/\-.*?\-/", "", text, flags=re.S)
+    body = re.sub(r"--[^\n]*", "", body)
     body = body.replace("<->", "↔").replace("->", "→")
     pairs = dict(zip("([{⟨", ")]}⟩"))
     stack = [(None, set())]
-    for ch in body:
+    i, n = 0, len(body)
+    while i < n:
+        ch = body[i]
         if ch in pairs:
             stack.append((pairs[ch], set()))
         elif ch in pairs.values():
@@ -35,10 +44,16 @@ def scan_precedence_trap(stmt, *, strict=False):
                 raise ValueError("mismatched Lean brackets")
             if len(stack) > 1:
                 stack.pop()
+        elif ch == ";" and len(stack) == 1:
+            stack[0][1].clear()
+        elif ch == "\n" and len(stack) == 1:
+            if re.match(r"[ \t]*(?:let|have|exact|classical)\b", body[i + 1:]):
+                stack[0][1].clear()
         elif ch in "→↔":
             stack[-1][1].add(ch)
             if len(stack[-1][1]) > 1:
                 return True
+        i += 1
     if strict and len(stack) != 1:
         raise ValueError("unclosed Lean brackets")
     return False
@@ -128,6 +143,17 @@ def stub_receipt(digest, count):
     return f"LEAN_STUB_OK sha256={digest} errors=0 sorry_warnings={count}"
 
 
+def _unfenced_lines(lines):
+    """Yield lines outside Markdown triple-backtick code fences."""
+    in_fence = False
+    for line in lines:
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            yield line
+
+
 def check_stub_log(evidence, digest, count):
     """Require the checker's original summary and success line in one attached log."""
     expected = stub_receipt(digest, count)
@@ -138,14 +164,15 @@ def check_stub_log(evidence, digest, count):
             lines = raw.decode(encoding).rstrip().splitlines()
         except UnicodeError:
             continue
-        if not any(line.startswith("LEAN_STUB_OK ") for line in lines):
+        unfenced = list(_unfenced_lines(lines))
+        if not any(line.startswith("LEAN_STUB_OK ") for line in unfenced):
             continue
         summaries = [line for line in lines if "error-lines=" in line and "warnings=" in line]
         if (len(lines) < 2 or lines[-1] != expected or summaries != [lines[-2]]
                 or not re.search(rf"\s+rc=0\s+error-lines=0\s+warnings={count}$", lines[-2])):
             raise ValueError("conflicting or stale Lean batch log")
         matches += 1
-    if matches != 1:
+    if matches < 1:
         raise ValueError("attach the matching lean_elab.py success log with its SHA-256 to lean.evidence")
 
 
@@ -155,6 +182,8 @@ def project(task, tier):
     if row.get("track") in ("A", "B"):
         if (row.pop("track") == "B") != (row.get("role") == "target"):
             raise ValueError("local track/role mismatch")
+    if row.get("role") != "target" and row.get("challenge_only") is False:
+        row.pop("challenge_only", None)
     for key in ("brief", "plain_statement"):
         block = task.get(key)
         if not isinstance(block, dict):
@@ -169,7 +198,13 @@ def project(task, tier):
     return row
 
 
+def check_target(row):
+    if row.get("role") == "target" and row.get("challenge_only") is not True:
+        raise ValueError(f"{row.get('id')}: open targets require challenge_only=true")
+
+
 def validate_row(row):
+    check_target(row)
     unknown = set(row) - PUBLIC
     if unknown:
         raise ValueError("non-public task fields: " + ", ".join(sorted(unknown)))
@@ -224,6 +259,22 @@ def verify_external(ids, snapshot):
             raise ValueError("dependency statement hash mismatch: " + key)
 
 
+def check_distinct_goals(rows):
+    """Only byte-identical statements with the same inputs are a mechanical veto."""
+    seen = {}
+    for row in rows:
+        stmt = row.get("statement")
+        if not isinstance(stmt, str) or not stmt:
+            continue  # A dependency-only record has no goal to compare.
+        imports, deps = row.get("imports", []), row.get("depends_on", [])
+        if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in (imports, deps)):
+            raise ValueError("invalid imports or dependencies")
+        key = (str(row.get("desk", "")), stmt, tuple(imports), tuple(sorted(deps)))
+        if key in seen:
+            raise ValueError(f"same goal and inputs: {seen[key]} and {row['id']}")
+        seen[key] = row["id"]
+
+
 def validate_dependencies(rows):
     if any(not isinstance(row.get("id"), str) or not isinstance(row.get("depends_on", []), list)
            or not all(isinstance(d, str) and d.strip() for d in row.get("depends_on", [])) for row in rows):
@@ -231,6 +282,7 @@ def validate_dependencies(rows):
     by_id = {row["id"]: row for row in rows}
     if not rows or len(by_id) != len(rows):
         raise ValueError("empty batch or duplicate ID")
+    check_distinct_goals(rows)
     graph = {}
     for task in rows:
         deps = [d for d in task.get("depends_on", []) if d in by_id]

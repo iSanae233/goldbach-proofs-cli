@@ -7,7 +7,7 @@ directory if you want to keep it.
 
 Three passes:
   1. exact id collision
-  2. character 3-gram Jaccard similarity on normalised text
+  2. character 3-gram Jaccard similarity against the corpus and within the draft
   3. keyword sweep, so you can read the neighbourhood of each topic yourself
 
 Pass 2 is a screening tool only.  Character n-grams cannot see "the same
@@ -38,9 +38,15 @@ Exit code 0 when there is no exact id collision and nothing above the
 similarity threshold; 1 otherwise.  With --sweep-only the exit code is 0.
 """
 import argparse
+import gzip
+from itertools import combinations
 import json
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from desk_response import emit  # noqa: E402
 
 PUNCT = re.compile(r"[\s\.,;:!?()\[\]{}<>\"'`·、，。；：！？（）【】《》—–\-]+")
 
@@ -58,7 +64,7 @@ KEYWORDS = {
     "sum-free": ["sum-free", "sum free", "无和集", "sumfree", "无和"],
     "Goldbach graph": ["goldbach graph", "goldbach 图", "prime-sum",
                        "哥德巴赫图", "素数和图"],
-    "restricted sumset": ["restricted sumset", "受限和集", "⊕", "限制和集"],
+    "restricted sumset": ["restricted sumset", "受限和集", "限制和集", "a ⊕ b", "a⊕b"],
     "sumset": ["sumset", "和集", "a+b"],
     "prime power": ["prime power", "素数幂"],
     "squarefree": ["square-free", "squarefree", "平方自由", "无平方因子"],
@@ -91,6 +97,25 @@ def jac(a, b):
     return inter / float(len(a) + len(b) - inter)
 
 
+def similarity_detail(first, second):
+    """Return (max_score, triggering_field, max_text_score)."""
+    best, field = 0.0, "text"
+    text_best = 0.0
+    for f1, g1 in first["fg"]:
+        for f2, g2 in second["fg"]:
+            score = jac(g1, g2)
+            if f1 in ("zh", "en") and f2 in ("zh", "en") and score > text_best:
+                text_best = score
+            if score > best:
+                best = score
+                field = f1 if f1 == f2 else f"{f1}/{f2}"
+    return best, field, text_best
+
+
+def similarity(first, second):
+    return similarity_detail(first, second)[0]
+
+
 def _task_rows(path):
     def unique(pairs):
         obj = {}
@@ -100,7 +125,9 @@ def _task_rows(path):
             obj[key] = value
         return obj
 
-    with open(path, encoding="utf-8-sig") as fh:
+    path_str = str(path)
+    opener = gzip.open if path_str.lower().endswith(".gz") else open
+    with opener(path_str, "rt", encoding="utf-8-sig") as fh:
         raw = json.load(fh, object_pairs_hook=unique)
     if isinstance(raw, dict) and "tasks" in raw:
         rows = raw["tasks"]
@@ -133,9 +160,10 @@ def _task_rows(path):
         stmt = t.get("statement") or ""
         if not all(isinstance(x, str) for x in (zh, en, stmt)) or not (zh + en + stmt).strip():
             raise ValueError(f"{path}: {tid} needs full text or statement. Do not compare summary rows")
+        fg = [(name, grams(norm(s))) for name, s in (("zh", zh), ("en", en), ("stmt", stmt)) if s]
         yield {"id": tid, "route": t.get("route_id"), "desk": t.get("desk"),
                "zh": zh, "en": en, "stmt": stmt, "text": zh or en or stmt,
-               "g": [grams(norm(s)) for s in (zh, en, stmt) if s],
+               "g": [g for _, g in fg], "fg": fg,
                "blob": (zh + " " + en + " " + stmt).lower()}
 
 
@@ -147,18 +175,18 @@ def new_rows(path):
     return list(_task_rows(path))
 
 
-def sweep(ex):
+def sweep(ex, out=print):
     """Pass 3: which existing tasks mention each topic.  Read the hits."""
-    print("\n## 3. keyword sweep over the corpus (read these, do not dismiss them)")
+    out("\n## 3. keyword sweep over the corpus (read these, do not dismiss them)")
     for name, pats in KEYWORDS.items():
         ids = sorted({e["id"] for e in ex
                       if any(p in e["blob"] for p in pats)})
-        print("\n  %-24s %d corpus task(s)" % (name, len(ids)))
+        out("\n  %-24s %d corpus task(s)" % (name, len(ids)))
         for i in ids[:25]:
             e = next(x for x in ex if x["id"] == i)
-            print("      %-56s route=%s" % (i, e["route"]))
+            out("      %-56s route=%s" % (i, e["route"]))
         if len(ids) > 25:
-            print("      ... +%d more" % (len(ids) - 25))
+            out("      ... +%d more" % (len(ids) - 25))
 
 
 def main():
@@ -169,6 +197,7 @@ def main():
     ap.add_argument("--top", type=int, default=3)
     ap.add_argument("--sweep-only", action="store_true",
                     help="run the keyword sweep alone, no candidate batch needed")
+    ap.add_argument("--out", help="save a new UTF-8 report file without overwriting")
     a = ap.parse_args()
 
     if not 0 <= a.thresh <= 1 or a.top < 1:
@@ -178,60 +207,78 @@ def main():
         new = new_rows(a.new) if a.new and not a.sweep_only else []
     except (OSError, ValueError) as exc:
         ap.error(str(exc))
-    print("=" * 78)
-    print("COLLISION CHECK   corpus=%d  threshold=%.2f%s"
-          % (len(ex), a.thresh, "  [sweep only]" if a.sweep_only else ""))
-    print("=" * 78)
+
+    lines = []
+
+    def out(msg=""):
+        lines.append(msg)
+
+    out("=" * 78)
+    out("COLLISION CHECK   corpus=%d  threshold=%.2f%s"
+        % (len(ex), a.thresh, "  [sweep only]" if a.sweep_only else ""))
+    out("=" * 78)
 
     if a.sweep_only:
-        sweep(ex)
-        print("\nReminder: built-in sweep keywords cover additive combinatorics only "
-              "and cannot detect restated conjectures. For other domains also run "
-              "'desk_api.py search <term> --status all' and read the hits.")
+        sweep(ex, out=out)
+        out("\nReminder: built-in sweep keywords cover additive combinatorics only "
+            "and cannot detect restated conjectures. For other domains also run "
+            "'desk_api.py search <term> --status all' and read the hits.")
+        emit("\n".join(lines), a.out)
         return 0
 
     if not a.new:
         ap.print_help()
         return 1
-    print("new=%d" % len(new))
+    out("new=%d" % len(new))
 
     ex_ids = {r["id"] for r in ex}
     hits = [r["id"] for r in new if r["id"] in ex_ids]
-    print("\n## 1. exact id collision: %d" % len(hits))
+    out("\n## 1. exact id collision: %d" % len(hits))
     for h in hits:
-        print("  !! %s" % h)
+        out("  !! %s" % h)
 
-    print("\n## 2. char 3-gram Jaccard")
+    out("\n## 2. char 3-gram Jaccard")
     flagged, worst = [], 0.0
     for r in new:
         scored = []
         for e in ex:
-            s = max(jac(x, y) for x in r["g"] for y in e["g"])
+            s, fld, txt_s = similarity_detail(r, e)
             if s > 0:
-                scored.append((s, e))
+                scored.append((s, fld, txt_s, e))
         scored.sort(key=lambda x: -x[0])
         top = scored[:a.top]
         best = top[0][0] if top else 0.0
         worst = max(worst, best)
-        print("  %-46s max=%.3f" % (r["id"], best))
-        for s, e in top:
-            print("        %.3f  %-56s route=%s" % (s, e["id"], e["route"]))
+        out("  %-46s max=%.3f" % (r["id"], best))
+        for s, fld, txt_s, e in top:
+            out("        %.3f [field=%-5s text=%.3f]  %-56s route=%s" % (s, fld, txt_s, e["id"], e["route"]))
         if best >= a.thresh:
             flagged.append((r, top))
-    print("\n### above threshold %.2f: %d   (worst overall %.3f)"
-          % (a.thresh, len(flagged), worst))
+    out("\n### above threshold %.2f: %d   (worst overall %.3f)"
+        % (a.thresh, len(flagged), worst))
     for r, top in flagged:
-        print("\n  %s" % r["id"])
-        print("    NEW: %s" % r["text"][:160])
-        for s, e in top:
-            print("    %.3f %s [%s]" % (s, e["id"], e["route"]))
-            print("         %s" % (e["zh"] or e["en"] or e["stmt"])[:160])
+        out("\n  %s" % r["id"])
+        out("    NEW: %s" % r["text"][:160])
+        for s, fld, txt_s, e in top:
+            out("    %.3f [field=%s, text=%.3f] %s [%s]" % (s, fld, txt_s, e["id"], e["route"]))
+            snippet = e["stmt"] if fld == "stmt" and txt_s < a.thresh else (e["zh"] or e["en"] or e["stmt"])
+            out("         %s" % " ".join(snippet.split())[:160])
 
-    sweep(ex)
-    print("\nReminder: pass 2 cannot detect restated conjectures, and pass-3 "
-          "built-in keywords cover additive combinatorics only. For other domains "
-          "also run 'desk_api.py search <term> --status all' and read the hits.")
-    return 1 if (hits or flagged) else 0
+    out("\n## 2b. within-batch candidates for independent merge review")
+    pairs = 0
+    for left, right in combinations(new, 2):
+        score, fld, txt_s = similarity_detail(left, right)
+        if score >= a.thresh:
+            out(f"  {left['id']} <-> {right['id']}  similarity={score:.3f} [field={fld}, text={txt_s:.3f}]")
+            pairs += 1
+    out(f"  {pairs} pair(s). Similarity alone does not establish redundancy.")
+
+    sweep(ex, out=out)
+    out("\nReminder: pass 2 cannot detect restated conjectures, and pass-3 "
+        "built-in keywords cover additive combinatorics only. For other domains "
+        "also run 'desk_api.py search <term> --status all' and read the hits.")
+    emit("\n".join(lines), a.out)
+    return 1 if (hits or flagged or pairs) else 0
 
 
 if __name__ == "__main__":

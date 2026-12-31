@@ -42,7 +42,7 @@ Keep **numerical screening**, **conditional argument**, **exact certificate**, a
 - Distinguish a configured schedule, an enabled schedule, and a verified activation receipt. Validate any scheduler with an isolated read-only trial first. Do not assume `Same conversation` binds to a manual research chat.
 - Keep one research owner and one publication writer per active package; a second executor reads receipts first and must not duplicate dispatch or overwrite live state. Reconcile stale records against actual jobs before takeover.
 - Prefer the watcher's `reintegration_action` and inspect `pending_reintegration` (legacy `overall_action = NONE` must not hide pending returns; failed/stale polls never establish no change).
-- No publishable card holds publication only—it does not automatically stop authorized research. A one-wave publication cap limits writes per activation, not future cycles.
+- A publication hold leaves authorized research available. Apply both the overall and per-desk [wave limits](desk-watch-and-loop.md) per activation. An explicitly lifted cap removes only that limit. Keep all reviews, resource limits, ownership and parent-refutation holds in force.
 
 ## 7. Decide what continues and what stops
 

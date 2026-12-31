@@ -20,6 +20,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import desk_response  # noqa: E402
+
 CONFIG_HINT = (
     "GOLDBACH_BASE must be a site base URL without embedded credentials, query or fragment.\n"
     "This package ships no host name and no credentials.  Ask the desk owner\n"
@@ -98,7 +103,7 @@ def retry_delay(headers, fallback):
 
 def _req(method, path, tok, body=None, timeout=90):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    h = {"Accept": "application/json", "User-Agent": "goldbach-research-loop"}
+    h = {"Accept": "application/json", "Accept-Encoding": "gzip", "User-Agent": "goldbach-research-loop"}
     if tok:
         h["Authorization"] = "Bearer " + tok
     if data is not None:
@@ -106,10 +111,10 @@ def _req(method, path, tok, body=None, timeout=90):
     req = request(require_base() + path, method, h, data)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read().decode("utf-8", "replace")
+            return r.status, desk_response.read_text(r)
     except urllib.error.HTTPError as e:
         with e:
-            return e.code, e.read().decode("utf-8", "replace")
+            return e.code, desk_response.read_text(e)
     except Exception as e:            # noqa: BLE001
         return -1, repr(e)
 

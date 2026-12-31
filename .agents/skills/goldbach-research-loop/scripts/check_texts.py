@@ -24,23 +24,45 @@ Exit code 0 when there are no hard problems, 1 otherwise.
 import argparse
 import importlib.util
 import json
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from desk_response import emit  # noqa: E402
 
 FIELDS = ("plain_zh", "plain_en", "brief_zh", "brief_en")
 
 QUOTES = "\"'\u201c\u201d\u2018\u2019"
-BAD_TOKENS = ["本轮", "上一轮", "清单", "this round", "the list", "the tier list",
+BAD_TOKENS = ["本轮", "上一轮", "清单", "this round", "the tier list",
               "the task list", "the roster"]
+# Flag staging-list references without blocking mathematical terms such as
+# "the list edge-coloring conjecture" or "the list chromatic index".
+STAGING_LIST_RE = re.compile(
+    r"\b(?:in|from|on|of)\s+the\s+list\b"
+    r"|\bthe\s+list\b(?!\s*(?:edge[- ]?colou?r|chromatic|colou?r|size|length|assignment|version|of\s+colou?r))",
+    re.IGNORECASE,
+)
 LABEL_RE = re.compile(r"(?<![A-Za-z])(?:doi|arxiv)(?![A-Za-z])", re.IGNORECASE)
-LEAN_RE = re.compile(r"(?:\bFinset\.filter\b|\bby\s+classical\s+exact\b)")
+LEAN_RE = re.compile(
+    r"(?:\bFinset\.\w+\b|\bFintype\.\w+\b|\bSimpleGraph\.\w+\b|\bNat\.card\b"
+    r"|\bby\s+classical\s+exact\b|\bsorry\b"
+    r"|\b[A-Z][a-z]+[A-Z][a-z]+[A-Z0-9][A-Za-z0-9_]*\b"
+    r"|\b[A-Z][a-z]+[A-Z][a-z]+\s+[a-z]\s+[a-z](?:\s+[A-Z])?\b)"
+)
+SCORING_LEAK_RE = re.compile(
+    r"(?:评分仅针对|仅按[^，。；]{0,16}评分|scored\s+strictly\s+on"
+    r"|\bpoints_base\b|\bresearch_theorem\b|\bresearch_open\b"
+    r"|\bmathlib_provable\b|\brubric_codes\b)",
+    re.IGNORECASE,
+)
 IDENT_RE = re.compile(r"(10\.\d{4,9}/|\b\d{4}\.\d{4,5}\b)")
 PREFIX_RE = re.compile(r"^\s*(【难度：|\[Difficulty:)")
 
 # Soft guidance only: the desk does not reject on length, but text outside
 # these ranges usually means the wrong content ended up in the wrong field.
-LEN = {"plain_zh": (150, 400), "plain_en": (150, 400),
-       "brief_zh": (200, 500), "brief_en": (200, 500)}
+LEN = {"plain_zh": (150, 400), "plain_en": (150, 650),
+       "brief_zh": (200, 500), "brief_en": (200, 650)}
 
 
 TIERS = {"simple": ("简单", "simple"), "medium": ("中等", "medium"),
@@ -102,8 +124,12 @@ def inspect_texts(v):
         for tok in BAD_TOKENS:
             if tok in low:
                 probs.append("%s contains the banned token %r" % (f, tok))
+        if STAGING_LIST_RE.search(s):
+            probs.append("%s contains a staging-list reference ('the list')" % f)
         if LEAN_RE.search(s):
-            probs.append("%s contains Lean syntax" % f)
+            probs.append("%s contains Lean syntax or tactic keyword" % f)
+        if f in ("brief_zh", "brief_en") and SCORING_LEAK_RE.search(s):
+            probs.append("%s leaks internal scoring rationale or metadata" % f)
         if IDENT_RE.search(s) or LABEL_RE.search(s):
             probs.append("%s contains a literature identifier (DOI / arXiv id)" % f)
         lo, hi = LEN[f]
@@ -128,11 +154,17 @@ def main():
     source = ap.add_mutually_exclusive_group()
     source.add_argument("--texts", help="trusted local Python TEXTS mapping or JSON")
     source.add_argument("--texts-json", help="independent JSON mapping to compare with the embedded fields")
+    ap.add_argument("--out", help="save a new UTF-8 report file without overwriting")
     a = ap.parse_args()
 
     src = a.texts or a.texts_json
     if a.texts_json and not a.texts_json.lower().endswith(".json"):
         ap.error("--texts-json expects a JSON file")
+
+    out_lines = []
+
+    def out(line):
+        out_lines.append(line)
 
     with open(a.tasks, encoding="utf-8-sig") as fh:
         tasks = json.load(fh)
@@ -140,19 +172,22 @@ def main():
         tasks = tasks.get("tasks", [tasks])
     if not isinstance(tasks, list) or not tasks or any(
             not isinstance(t, dict) or not isinstance(t.get("id"), str) or not t["id"].strip() for t in tasks):
-        print("[HARD] expected a nonempty task list with IDs")
+        out("[HARD] expected a nonempty task list with IDs")
+        emit("\n".join(out_lines), a.out)
         return 1
     ids = [t["id"] for t in tasks]
     task_map = {t["id"]: t for t in tasks}
     try:
         texts = load_texts(src) if src else {tid: extract_texts(task)[0] for tid, task in task_map.items()}
     except (ValueError, OSError) as exc:
-        print("[HARD] " + str(exc))
+        out("[HARD] " + str(exc))
+        emit("\n".join(out_lines), a.out)
         return 1
     if not src:
-        print("Checking embedded bilingual fields only. No separate author mapping compared.")
+        out("Checking embedded bilingual fields only. No separate author mapping compared.")
     if len(task_map) != len(ids) or not isinstance(texts, dict):
-        print("[HARD] duplicate task ID or invalid text mapping")
+        out("[HARD] duplicate task ID or invalid text mapping")
+        emit("\n".join(out_lines), a.out)
         return 1
 
     hard = 0
@@ -160,23 +195,23 @@ def main():
     extra = [i for i in texts if i not in task_map]
     if missing:
         hard += 1
-        print("[MISSING] %d task id(s) have no text: %s" % (len(missing), missing[:10]))
+        out("[MISSING] %d task id(s) have no text: %s" % (len(missing), missing[:10]))
     if extra:
         hard += 1
-        print("[EXTRA] %d text key(s) are not task ids: %s" % (len(extra), extra[:10]))
+        out("[EXTRA] %d text key(s) are not task ids: %s" % (len(extra), extra[:10]))
 
     for f in FIELDS:
         ls = [len(v[f]) for v in texts.values()
               if isinstance(v, dict) and isinstance(v.get(f), str)]
         if ls:
-            print("  %-9s len %d..%d over %d entries" % (f, min(ls), max(ls), len(ls)))
+            out("  %-9s len %d..%d over %d entries" % (f, min(ls), max(ls), len(ls)))
 
     for tid in ids:
         if tid not in texts:
             continue
         v = texts[tid]
         if not isinstance(v, dict):
-            print("[HARD] %s: expected an object with four text fields" % tid)
+            out("[HARD] %s: expected an object with four text fields" % tid)
             hard += 1
             continue
         probs, soft = inspect_texts(v)
@@ -192,11 +227,12 @@ def main():
             probs.append(str(exc))
         if probs:
             hard += 1
-            print("[HARD] %s: %s" % (tid, "; ".join(probs)))
+            out("[HARD] %s: %s" % (tid, "; ".join(probs)))
         if soft:
-            print("[soft] %s: %s" % (tid, "; ".join(soft)))
+            out("[soft] %s: %s" % (tid, "; ".join(soft)))
 
-    print("--- tasks %d, texts %d, hard problems %d" % (len(ids), len(texts), hard))
+    out("--- tasks %d, texts %d, hard problems %d" % (len(ids), len(texts), hard))
+    emit("\n".join(out_lines), a.out)
     return 1 if hard else 0
 
 

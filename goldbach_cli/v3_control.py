@@ -34,7 +34,7 @@ from .config import (
 from .http_auth import LEGACY_SITES, load_latest_cached_contributor_pass
 from .lean_guard import (
     BASE_IMPORTS, FORBIDDEN_DECIDE_RE, check_source_guards, import_allowed, parse_import_header, space_modulo,
-    DEFAULT_FORBIDDEN, theorem_target_error,
+    DEFAULT_FORBIDDEN, mask_frozen_closure, theorem_target_error,
 )
 from .proof_files import policy_limit, read_proof_source, write_prepared_template
 
@@ -432,7 +432,7 @@ def local_preflight(
     forbidden = policy_doc.get("forbidden_patterns") or []
     if not isinstance(forbidden, list) or not all(isinstance(p, str) and p for p in forbidden):
         raise SystemExit("Invalid forbidden_patterns in server policy. Check the selected site.")
-    forb_re = (re.compile("|".join([*forbidden, FORBIDDEN_DECIDE_RE.pattern]), re.MULTILINE)
+    forb_re = (re.compile("|".join([*forbidden, FORBIDDEN_DECIDE_RE.pattern, r"\b_root_\b"]), re.MULTILINE)
                if forbidden else DEFAULT_FORBIDDEN)
     attr_re = re.compile(policy_doc["allowed_attr_pattern"]) if policy_doc.get("allowed_attr_pattern") else ALLOWED_ATTR_RE
     opt_re = re.compile(policy_doc["allowed_set_option_pattern"]) if policy_doc.get("allowed_set_option_pattern") else ALLOWED_SET_OPTION_RE
@@ -523,7 +523,9 @@ def local_preflight(
             if mod.startswith("Conjectures.") and mod not in bundle_mods:
                 ext_community.add(mod)
 
-        cleaned = opt_re.sub("", attr_re.sub("", text))
+        scan = (mask_frozen_closure(text, cur_mod, expected_statement, kind)
+                if relpath == entry_file else text)
+        cleaned = opt_re.sub("", attr_re.sub("", scan))
         hit = forb_re.search(cleaned)
         if hit:
             errors.append(f"{relpath}: forbidden token {hit.group(0)!r}")

@@ -44,9 +44,7 @@ def call(method, path, body=None, dry_run=False, retries=4, tok=None):
     if dry_run:
         url += ("&" if "?" in url else "?") + "dry_run=1"
     data = None
-    headers = {"Accept": "application/json", "User-Agent": "goldbach-research-loop"}
-    if method == "GET":
-        headers["Accept-Encoding"] = "gzip"
+    headers = {"Accept": "application/json", "Accept-Encoding": "gzip", "User-Agent": "goldbach-research-loop"}
     if tok is None:
         if method == "GET":
             headers.update(desk_auth.reader_headers(desk_auth.require_base(), path))
@@ -112,7 +110,7 @@ def unwrap(d, keys=("tasks", "items", "data", "results")):
 PAGE = 50           # full-payload /api/v1/tasks is capped at 50 rows; use summary=1 for up to 200
 
 
-def fetch_all_tasks(status=None, limit=PAGE, attempts=5, query=None, summary=False, desk=None):
+def fetch_all_tasks(status=None, limit=PAGE, attempts=5, query=None, summary=False, desk=None, page_delay=0.25):
     """Page through /api/v1/tasks and return (rows_by_id, report).
 
     `status` must be given explicitly for anything other than open, because the
@@ -190,6 +188,8 @@ def fetch_all_tasks(status=None, limit=PAGE, attempts=5, query=None, summary=Fal
         off += len(lst)
         if total is None or off >= total:
             break
+        if page_delay and page_delay > 0:
+            time.sleep(page_delay)
     if total is not None and len(out) != total:
         shortfalls.append("unique task count differs from total")
     report = {
@@ -323,6 +323,10 @@ def _parser():
         p.add_argument("id")
         if name == "job":
             p.add_argument("--wait", action="store_true", help="wait for the job verdict without resubmission")
+            p.add_argument("--timeout", type=float, default=300.0,
+                           help="maximum seconds to wait with --wait (default 300; 0 for no limit)")
+            p.add_argument("--interval", type=float, default=2.0,
+                           help="poll interval in seconds with --wait (default 2.0)")
         if name == "patch":
             p.add_argument("file")
         if name == "close":
@@ -361,6 +365,23 @@ def main(argv):
         rows, report = fetch_all_tasks("all", desk=desk)
         result = routing_observation(desk, rows, report)
         emit(json.dumps(result, ensure_ascii=False, indent=2), args.out if report["complete"] else None)
+        summary_msg = {
+            "desk": desk,
+            "observation": result["observation"],
+            "complete": report["complete"],
+            "collected": report["collected"],
+            "api_total": report["api_total"],
+            "visible_challenges": len(result["visible_challenge_ids"]),
+            "written": args.out if (args.out and report["complete"]) else None,
+        }
+        print(json.dumps(summary_msg, ensure_ascii=False), file=sys.stderr)
+        if not report["complete"]:
+            print(
+                f"INCOMPLETE routing read for {desk} ({'; '.join(report['shortfalls'])}). "
+                f"--out was not written. Set GOLDBACH_TOKEN or GOLDBACH_AUTH_PASS for /api/v1/tasks, "
+                f"or inspect public /problems/{desk}/api/task-page?state=target.",
+                file=sys.stderr,
+            )
         return 0 if report["complete"] else 1
     if cmd == "routes":
         query = "?" + urllib.parse.urlencode({"desk": desk}) if desk else ""
@@ -383,6 +404,9 @@ def main(argv):
     if cmd == "task":
         return _emit(*call("GET", "/api/v1/tasks/" + key))
     if cmd == "job":
+        if args.timeout < 0 or args.interval <= 0:
+            parser.error("--timeout must be >= 0 and --interval must be > 0")
+        deadline = (time.monotonic() + args.timeout) if (args.wait and args.timeout > 0) else None
         while True:
             code, text = call("GET", "/api/v1/jobs/" + key)
             if code != 200 or not args.wait:
@@ -391,12 +415,21 @@ def main(argv):
                 job = json.loads(text)
             except ValueError:
                 return _emit(code, text)
-            if not isinstance(job, dict) or job.get("state") not in ("queued", "running"):
+            state = job.get("state") if isinstance(job, dict) else None
+            if not isinstance(job, dict) or state not in ("queued", "running"):
                 _emit(code, text)
                 result = job.get("result") if isinstance(job, dict) else None
-                return 0 if (isinstance(result, dict) and job.get("state") == "completed"
+                return 0 if (isinstance(result, dict) and state == "completed"
                              and result.get("verdict") == "accepted") else 1
-            time.sleep(2)
+            if deadline is not None and time.monotonic() >= deadline:
+                _emit(code, text)
+                print(
+                    f"Timed out waiting for job {args.id} after {args.timeout:.0f}s (still {state}). "
+                    f"Poll the same job ID again without resubmitting.",
+                    file=sys.stderr,
+                )
+                return 1
+            time.sleep(args.interval)
     if cmd == "auth":
         prefix = "" if not desk or desk == "goldbach" else "/problems/" + desk
         return _emit(*call("GET", prefix + "/api/task?lemma=" + key, tok=""))

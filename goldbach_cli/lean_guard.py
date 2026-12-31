@@ -108,6 +108,33 @@ def strip_lean_comments(text: str) -> str:
     return "".join(out)
 
 
+_FROZEN_CLOSURE = re.compile(r"(?<![\w'.])_root_(?=\.closure(?:[\s()]|$))")
+
+
+def mask_frozen_closure(text, module, statement, kind):
+    """Return a token-scan copy only. Never normalize the submitted declaration."""
+    if (kind not in ("prove", "refute") or not module or not statement
+            or "_root_.closure" not in text or "_root_.closure" not in statement):
+        return text
+    neg = "¬ " if kind == "refute" else ""
+    prefix = f"theorem {module} : {neg}("
+    signature = prefix + statement + ") := by"
+    start = text.find(signature)
+    if start < 0 or (start and text[start - 1] != "\n"):
+        return text
+    end = start + len(signature)
+    if end < len(text) and not text[end].isspace():
+        return text
+    # A copy inside a comment or a second target is not an official declaration.
+    source = strip_lean_comments(text)
+    targets = [m for m in _THEOREM_DECL.finditer(source) if m[1] == module]
+    if (len(targets) != 1 or not source.startswith(signature, targets[0].start())
+            or source.count("\n", 0, targets[0].start()) != text.count("\n", 0, start)):
+        return text
+    pos = start + len(prefix)
+    return text[:pos] + _FROZEN_CLOSURE.sub("      ", statement) + text[pos + len(statement):]
+
+
 def check_source_guards(
     text: str,
     raw_len: int,
@@ -115,15 +142,20 @@ def check_source_guards(
     label: str = "",
     max_file_bytes: int = 128 * 1024,
     forbidden_re: re.Pattern[str] | None = DEFAULT_FORBIDDEN,
+    target_module=None,
+    expected_statement=None,
+    kind=None,
 ) -> list[str]:
     """Scan raw lines including comments. V3 supplies its own policy-driven token scan."""
     errors: list[str] = []
     prefix = f"{label}:" if label else "line "
     lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
+    scan = mask_frozen_closure(text, target_module, expected_statement, kind)
+    token_lines = lines if scan is text else scan.split("\n")
     max_hb_count = 0
     for line_no, ln in enumerate(lines, 1):
         if forbidden_re is not None:
-            cleaned = _GUARD_SIMP_ATTR.sub("", _GUARD_LIMIT_OPTION.sub("", ln))
+            cleaned = _GUARD_SIMP_ATTR.sub("", _GUARD_LIMIT_OPTION.sub("", token_lines[line_no - 1]))
             bad = forbidden_re.search(cleaned)
             if bad:
                 token = bad.group(0).strip()
@@ -321,6 +353,9 @@ def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_
         len(lean_bytes),
         label="",
         max_file_bytes=MAX_PROOF_BYTES,
+        target_module=gap.get("module") if require_theorem else None,
+        expected_statement=gap.get("statement"),
+        kind=kind,
     )
     if guard_errors:
         raise SystemExit("REFUSED: " + guard_errors[0])
